@@ -1,9 +1,42 @@
-;; we do not have exceptions yet, so the type errors that will
-;; eventually trow exceptions should print an error and stop the
-;; procedure execution until we have exceptions.
+;; The namespace clodin contains the clojure macros and functions to define
+;; clodin procedures and globals etc. It is also the namespace for
+;; built in clodin procedures that can be called from user code.
+(ns clodin-example
+  (:require [clodin :refer :all]))
+
+;; this is the hello world.
+(procedure main []
+  (println "Hello, world!"))
+
+;; scalar types are expressed as keywords
+:i64 ;; a 64 bit integer
+:f64 ;; a 64 bit floating point number
+:boolean ;; an eight bit integer that can be either 1 or 0
+:void ;; void means "no value"
+:pointer ;; an untyped pointer
+
+;; procedures return the value of the last expression. println does
+;; not return a value so main's return type is :void above.
+
+;; integer literals default to :i64, so this procedures return type
+;; is :i64
+(procedure a-sum []
+  (+ 1 2))
+
+;; if the last expression returns a value, but you don't want your
+;; procedure to return a value, you can add an explicit :void return
+;; type. This is a useless procedure:
+(procedure a-sum [] :void
+  (+ 1 2))
+
+;; procedure argument types come after the argument symbol
+(procedure sum [x :i64 y :64]
+  (+ x y))
+
+(variable the-number :i64 42)
 
 ;; buffer-set get's element size from (size-of :T)
-(defproc buffer-set [pointer [:T :*] index :i64 value :T]
+(procedure buffer-set [pointer [:T :*] index :i64 value :T]
   (store (pointer-add pointer
                       (* index (size-of :T)))
          value))
@@ -11,28 +44,32 @@
 (comment
   ;; pointer syntax
   [:i64 :*] ;; pointer to i64
-  [:i64 :* :*] ;; pointer to a pointer to i64
+  [:i64 :* :*] ;; pointer to a pointer to i64<J
 
-  [:i64 10 :*] ;; pointer to an array of lenght 10
-  [:i64 10 :* :*] ;; pointer to a pointer to an array of lenght 10
-  [Person :*] ;; pointer to a struct
-  [[DynamicArray :T] :*] ;; pointer to a generic struct
+  [[:i64 10] :*] ;; pointer to a slice of lenght 10
+  [[:i64 10] :* :*] ;; pointer to a pointer to a i64 slice of lenght 10
+  [Person :*] ;; pointer to a struct of type Person
+  [Person 10] ;; a slice of 10 person structs
+  [[Person 10] :*] ;; pointer to a slice of 10 person structs
+
+  [[DynamicArray :T] :*] ;; pointer to a generic struct of type DynamicArray
   [[DynamicArray Person] :*] ;; pointer to a specialized generic struct
 
-  [Person 10] ;; an array of 10 person structs
+  ;; pointer to a procedure that takes and returns :i64
+  [[procedure [number :i64] :i64] :*]
 
   ;; nil can be stored to pointer of any type
+  ;; malloc returns untyped :pointer that must be cased to a typed pointer
   (let [pointer [:i64 :*] nil]
-    (set pointer (pointer-cast (malloc (* 5 (size-of :i64)))
-                               [:i64 :*]))
+    (set pointer (cast (malloc (* 5 (size-of :i64)))
+                       [:i64 :*]))
     (buffer-set pointer 0 42))
 
-  ;; initializing [:i32 :*] pointer with :k64* pointer throws an exception
-  (let [pointer [:i32 :*] (pointer-cast (malloc (* 5 (size-of :i64)))
-                                        [:i64 :*])])
+  ;; initializing [:i32 :*] pointer is a compile time type error
+  (let [pointer [:i32 :*] (cast (malloc (* 5 (size-of :i64)))
+                                [:i64 :*])])
 
-  ;; initializing [:i32 :*] pointer with untyped :ptr pointer throws an
-  ;; exception
+  ;; initializing [:i32 :*] pointer with untyped :pointer pointer is a compile time type error
   (let [pointer [:i32 :*] (malloc (* 5 (size-of :i64)))])
 
   ;; number literals are automatically cast to the expected type
@@ -40,7 +77,18 @@
 
   )
 
-(defproc fill-buffer-i64 [pointer [:i64 :*] value :i64 count :i64]
+;; to get a pointer to a variable use the "pointer" form.
+
+(procedure bump-it-up [number [:64 :*]]
+  (store number
+         (+ 1 (load number))))
+(comment
+  (let [number :i64 41]
+    (bump-it-up (pointer number))
+    number))
+
+
+(procedure fill-buffer-i64 [pointer [:i64 :*] value :i64 count :i64]
   (let [index :i64 0]
     (while (< index count)
       (buffer-set pointer index value)
@@ -50,66 +98,80 @@
 ;; letter.  Built in types are keywords that start with a lower case
 ;; letter. User defined types are symbols that start with upper case
 ;; letter.
-(defproc fill-buffer [pointer [:T :*] value :T count :i64]
+(procedure fill-buffer [pointer [:T :*] value :T count :i64]
   (let [index :i64 0]
     (while (< index count)
       (buffer-set pointer index value)
       (set index (+ index 1)))))
 
-;; the array length is the template parameter :N. array-length gives
-;; the length at compile time. array-set checks that index is less
-;; than length. Accessing ;; array with two large index throws an
+;; the slice length is the template parameter :N. slice-length gives
+;; the length at compile time. slice-set checks that index is less
+;; than length. Accessing slice with two large index throws a runtime
 ;; exception.
-(defproc fill-array-i64 [array [:i64 :N] value :i64]
+(procedure fill-slice-i64 [slice [:i64 :N] value :i64]
   (let [index :i64 0]
-    (while (< index (array-length array))
-      (array-set array index value)
+    (while (< index (slice-length slice))
+      (slice-set slice index value)
       (set index (+ index 1)))
-    array))
+    slice))
 
 
 (comment
-  ;; array types have fixed size at compile time. At runtime they are
+  ;; slice types have fixed size at compile time. At runtime they are
   ;; bare pointers.
-  (let [array [:i64 10] :zero-initialized] ;; zero initialized array
-    (fill-array-i64 array 42))
+  (let [slice [:i64 10] :zeroed] ;; zero initialized slice
+    (fill-slice-i64 slice 42))
 
-  (let [array [:i64 10] :uninitialized] ;; uninitialized array
-    (fill-array-i64 array 42))
+  (let [slice [:i64 10] :uninitialized] ;; uninitialized slice
+    (fill-slice-i64 slice 42))
 
-  ;; array literals
+  ;; slice literals
   [:i64 [1 2 3]]
-  [:i64 500 :zero-initialized]
+  [:i64 500 :zeroed]
   [:i64 500 :uninitialized]
 
-  (let [array [:i64 3] [:i64 [1 2 3]]]
-    (array-get array 1))
+  (let [slice [:i64 3] [:i64 [1 2 3]]]
+    (slice-get slice 1))
 
   ;; this mismatch in type length 6 and literal length 3 throws an
   ;; exception
-  (let [array [:i64 6] [:i64 [1 2 3]]])
+  (let [slice [:i64 6] [:i64 [1 2 3]]])
 
   )
 
-(defstruc [DynamicArray :T]
-  :pointer [:T :*]
-  :capacity :i64
-  :size :i64)
-
-(defproc dynamic-array-set [dynamic-array [DynamicArray :T] index :i64 value :T]
-  (when (< index (:size dynamic-array))
-    (buffer-set (:pointer dynamic-array) index value)))
-
-;; user defined types are symbols, because they have a definition in
+;; composite types are symbols, because they have a definition in
 ;; the source code and they are represented as vars with the source
 ;; code file and line in the metadata
-(defstruc String
-  :size :i64
-  :pointer [:i8 :*])
+
+(struct [DynamicArray :T]
+  :pointer [:T :*]
+  :length :i64
+  :capacity :i64)
+
+;; in clojure DynamicArrray is a var that contains:
+
+{:name "DynamicArray"
+ :type-variables [:T]
+ :fields [:pointer [:T :*]
+          :length :i64
+          :capacity :i64]}
+
+(procedure dynamic-array-set [dynamic-array [DynamicArray :T]
+                              index :i64
+                              value :T]
+  (when (< index (:length dynamic-array))
+    (buffer-set (:pointer dynamic-array) index value)))
+
+(struct [Slice :T]
+  :pointer [:T :*]
+  :length :i64)
+
+;; types can be given new names with the "alias" form
+(alias String [Slice :i8])
 
 (comment
   ;; string literals compile to String structs
-  (:size "Hello") ;; evaluates to 5
+  (:length "Hello") ;; evaluates to 5
 
   ;; this turns String struct into a null terminated c string by
   ;; copying the string and adding the terimnating null.
@@ -118,52 +180,58 @@
 
   )
 
-(defstruc Person
+(struct Person
   :name String
   :age :i8)
 
+
+(macro set-fields [struct & field-value-pairs]
+       (assert (< (count field-value-pairs)))
+
+       )
+
 (comment
 
-  ;; assoc sets one or more struct filelds and returns the struct
+  ;; set-fields sets one or more struct filelds and returns the struct
   ;; all of these return 10
-  (:age (let [person Person :zero-initialized]
-          (assoc person :age 10)
-          (assoc person :name "Jack")))
+  (:age (let [person [Person :zeroed]]
+          (set-fields person :age 10)
+          (set-fields person :name "Jack")))
 
-  (:age (let [person Person :zero-initialized]
-          (assoc person
-                 :name "Jack"
-                 :age 10)))
+  (:age (let [person [Person :zeroed]]
+          (set-fields person
+                      :name "Jack"
+                      :age 10)))
 
-  (:age (assoc [Person :zero-initialized]
-               :name "Jack"
-               :age 10))
+  (:age (set-fields [Person :zeroed]
+                    :name "Jack"
+                    :age 10))
 
-  ;; "pointer" creates a pointer to a variable. Assoc mutates the
+  ;; "pointer" creates a pointer to a variable. set-fields mutates the
   ;; pointee and returns the pointer
-  (let [person Person :zero-initialized
+  (let [person Person :zeroed
         person-pointer [Person :*] (pointer person)]
-    (assoc person-pointer :name "Jack")
-    (assoc person-pointer :age 10))
+    (set-fields person-pointer :name "Jack")
+    (set-fields person-pointer :age 10))
 
   )
 
 ;; this creates person struct in the stack. Assoc calls mutate it and
 ;; finally it is copied to the caller as a retrun value
-(defproc create-person [name String age :i8]
-  (let [person Person :zero-initialized]
-    (assoc person :name name)
-    (assoc person :age age)))
+(procedure create-person [name String age :i8]
+  (let [person [Person :zeroed]]
+    (set-fields person :name name)
+    (set-fields person :age age)))
 
 ;; this mutates the pointee and returns the pointer
-(defproc set-person-name [person-pointer [Person :*]]
-  (assoc person-pointer :name "Jack"))
+(procedure set-person-name [person-pointer [Person :*]]
+  (set-fields person-pointer :name "Jack"))
 
 (comment
   ;; struct literals
   [Person {:name "Jack"
            :age 50}]
-  [Person :zero-initialized]
+  [Person :zeroed]
   [Person :uninitialized]
 
   ;; uninitialized fields in a struct literal are zero initialized
@@ -172,3 +240,35 @@
     (:age jack))
 
   )
+
+;; overloading procedures
+
+(struct [DynamicArray :T]
+  :pointer [:T :*]
+  :capacity :i64
+  :length :i64)
+
+(procedure update [pointer [:T :*]
+                   a-procedure [procedure [value :T] :T]]
+  (store pointer
+         (a-procedure (load pointer))))
+
+(procedure update [slice [:T :N]
+                   index :i64
+                   a-procedure [procedure [value :T] :T]]
+  (assert (< index (:length slice)))
+
+  (let [element-pointer (pointer-add (:pointer slice)
+                                     (* index
+                                        (size-of :T)))])
+  (store element-pointer
+         (a-procedure (load element-pointer))))
+
+(procedure map! [array [DynamicArray :T]
+                 a-procedure [procedure [value :T] :T]]
+  (let [index :i64 0]
+    (while (< index (:length array))
+      (dynamic-array/set array
+                         index
+                         (a-procedure (dynamic-array/get array
+                                                         index))))))
