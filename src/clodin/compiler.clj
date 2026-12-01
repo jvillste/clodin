@@ -43,8 +43,12 @@
   the object file to the system C linker. One of those namespaces must define
   a procedure named main.
 
-  Local variables are introduced with (let [name type value ...] body...)
-  and mutated with (set name value). Loops are written with
+  Local variables are introduced with (let [name value ...] body...) and
+  mutated with (set name value). A binding may also be written as
+  (let [name type value ...]): the declared type is then checked against the
+  value instead of inferred from it. A binding written without a type takes the
+  type of its initial value, so a value that produces none, such as a when or a
+  :void call, cannot be bound. Loops are written with
   (while condition body...).
 
   Every procedure and global is registered under a qualified name,
@@ -1172,10 +1176,11 @@
           [state nil nil])))))
 
 (defn- compile-let
-  "Compiles (let [name type value ...] body...). Every binding gets its
-  own stack slot, so a later binding may shadow an earlier one and the
-  initial value of a binding is evaluated in the environment of the
-  bindings before it.
+  "Compiles (let [name type value ...] body...). The type is always written
+  out here, because elaborate-form gives a binding written as [name value] the
+  type of its initial value. Every binding gets its own stack slot, so a later
+  binding may shadow an earlier one and the initial value of a binding is
+  evaluated in the environment of the bindings before it.
 
   value-needed? false compiles the body in statement position, which a let in
   statement position forwards to its own last body form."
@@ -1198,8 +1203,16 @@
                     (let [[state value value-type]
                           (compile-expression state environment value-form)]
                       (when-not (= type value-type)
-                        (throw (ex-info (str "let binding " name " is declared as " type
-                                             " but its value is " (type-name value-type))
+                        ;; A declared type is the user's, so a mismatch is their
+                        ;; error. An inferred type came from form-type, so a
+                        ;; mismatch means the type rule and codegen disagree.
+                        (throw (ex-info (if (:inferred (meta name))
+                                          (str "The let binding " name
+                                               " was inferred as " type
+                                               " but compiling its value produced "
+                                               (type-name value-type))
+                                          (str "let binding " name " is declared as " type
+                                               " but its value is " (type-name value-type)))
                                         {:name name :type type :value-type value-type})))
                       (let [alloca (llvm/hoisted-alloca
                                     (:builder state) (:context state) (:arena state)
@@ -1207,7 +1220,8 @@
                                     (llvm/type-for (:context state) type))
                             _ (llvm/build-store (:builder state) value alloca)]
                         [state (assoc environment name
-                                      {:type type :value alloca :kind :local})])))
+                                      (cond-> {:type type :value alloca :kind :local}
+                                        (:inferred (meta name)) (assoc :inferred? true)))])))
                   [state environment]
                   (partition 3 bindings))]
       (let [inner (compile-body state environment body-forms value-needed?)]
@@ -1233,7 +1247,9 @@
         (let [[state value value-type] (compile-expression state environment value-form)]
           (when-not (= (:type local) value-type)
             (throw (ex-info (str "Cannot set " name " of type " (:type local)
-                                 " to a value of type " (type-name value-type))
+                                 " to a value of type " (type-name value-type)
+                                 (when (:inferred? local)
+                                   "; its type was inferred from its initial value"))
                             {:name name :type (:type local) :value-type value-type})))
           (llvm/build-store (:builder state) value (:value local))
           [state nil nil]))
@@ -1624,64 +1640,330 @@
       :else (let [[state _value _type] (compile-expression state environment expression)]
               [state nil nil]))))
 
-(defn- expression-type
-  "Returns the clodin type a form produces, or nil when there is none."
-  [environment expression]
+(def ^:private compiler-forms
+  "The names the compiler lowers itself. A definition may shadow one, because
+  an unqualified reference always means the form, so a procedure or global
+  with one of these names is reachable only by its qualified name."
+  '#{+ - * / < <= > >= = if when while let set load store pointer-add
+     buffer-get buffer-set to-pointer to-float to-f32 to-i32 to-i64 sqrt abs
+     min max print println stack-allocate pointer-call})
+
+(def ^:private form-type-rules
+  "How form-type types a compiler form whose result type is fixed or comes
+  from one operand. :operand means the type of the first operand, because
+  compile-arithmetic and the intrinsics also make every other operand share
+  it. A nil rule means the form produces no value.
+
+  A form whose type depends on more than that, such as load, let or if, has a
+  branch of its own in form-type instead. test-form-type-rules-cover-every-
+  compiler-form keeps the two lists together with compiler-forms, and
+  form-type refuses to treat an unlisted compiler form as a procedure call."
+  '{+ :operand
+    - :operand
+    * :operand
+    / :operand
+    < :boolean
+    <= :boolean
+    > :boolean
+    >= :boolean
+    = :boolean
+    to-float :f64
+    to-f32 :f32
+    to-i32 :i32
+    to-i64 :i64
+    sqrt :operand
+    abs :operand
+    min :operand
+    max :operand
+    pointer-add :ptr
+    to-pointer :ptr
+    stack-allocate :ptr
+    store nil
+    buffer-set nil
+    set nil
+    print nil
+    println nil
+    when nil
+    while nil})
+
+(def ^:private form-type-specials
+  "The compiler forms whose result type form-type reads from the shape of the
+  form itself: the element type of a memory access, the body of a let, the
+  arms of an if and the signature of a pointer call."
+  '#{load buffer-get let if pointer-call})
+
+(deftest test-form-type-rules-cover-every-compiler-form
+  (is (= compiler-forms
+         (into form-type-specials (keys form-type-rules)))))
+
+(defn- form-type
+  "The clodin type a form produces, or nil when it produces no value. This is
+  the single place that says what type a form has: elaboration asks it for the
+  type of an untyped let binding, return type inference asks it for the type
+  of a procedure body, and codegen has to produce a value of the type it
+  returns.
+
+  An if is typed from both arms, because the branch produces a value only
+  when they agree. Neither arm is known to diverge here, so an early return
+  would have to tell form-type which arms terminate."
+  [environment form]
   (cond
-    (integer? expression) :i64
-    (float? expression) :f64
-    (boolean? expression) :boolean
-    (string? expression) :ptr
-    (symbol? expression) (or (:type (get environment expression))
-                             (some-> (resolve-global-name (get environment ::namespace)
-                                                          expression)
-                                     globals/global-type))
-    (seq? expression)
-    (let [operator (first expression)]
+    (integer? form) :i64
+    (float? form) :f64
+    (boolean? form) :boolean
+    (string? form) :ptr
+    (symbol? form) (or (:type (get environment form))
+                       (some-> (resolve-global-name (get environment ::namespace)
+                                                    form)
+                               globals/global-type))
+    (seq? form)
+    (let [operator (first form)]
       (when (symbol? operator)
+        (when (and (contains? compiler-forms operator)
+                   (not (or (contains? form-type-rules operator)
+                            (contains? form-type-specials operator))))
+          (throw (ex-info (str "No type rule for the compiler form " operator)
+                          {:operator operator :form form})))
         (cond
-          (#{'+ '- '* '/} operator) (expression-type environment (second expression))
-          (#{'< '<= '> '>= '=} operator) :boolean
-          (= operator 'to-float) :f64
-          (= operator 'to-f32) :f32
-          (= operator 'to-i32) :i32
-          (= operator 'to-i64) :i64
-          (#{'sqrt 'abs} operator) (expression-type environment (second expression))
-          (#{'min 'max} operator) (expression-type environment (second expression))
-          (= operator 'load) (second expression)
-          (= operator 'store) nil
-          (= operator 'pointer-add) :ptr
-          (= operator 'buffer-get) (nth expression 2)
-          (= operator 'buffer-set) nil
-          (= operator 'to-pointer) :ptr
-          (= operator 'pointer-call)
-          ;; A malformed form falls through as no value so that compilation
-          ;; reports the arity error rather than this reader.
-          (when (>= (count expression) 4)
-            (:return-type (pointer-call-signature (nth expression 2)
-                                                  (nth expression 3))))
-          (= operator 'stack-allocate) :ptr
+          (contains? form-type-rules operator)
+          (let [rule (get form-type-rules operator)]
+            (if (= :operand rule)
+              (form-type environment (second form))
+              rule))
+
+          (= operator 'load) (second form)
+          (= operator 'buffer-get) (nth form 2)
+
           (= operator 'let)
-          (let [[_ bindings & inner-body] expression
-                environment (reduce (fn [env [name declared-type _]]
-                                      (assoc env name {:type declared-type}))
-                                    environment
-                                    (partition 3 bindings))]
-            (expression-type environment (last inner-body)))
-          (= operator 'set) nil
-          (#{'print 'println} operator) nil
-          (= operator 'if) (expression-type environment (nth expression 2))
-          (= operator 'when) nil
-          (= operator 'while) nil
-          :else (let [referring-namespace (get environment ::namespace)
-                      qualified (names/resolve-name
-                                 referring-namespace operator
-                                 #(get @procedure-registry %))
-                      external (get @external-registry (str operator))]
-                  (if qualified
-                    (:return-type (get @procedure-registry qualified))
-                    (:return-type external))))))
+          (let [[_ bindings & inner-body] form
+                environment (reduce (fn [environment [name declared-type _]]
+                                    (assoc environment name {:type declared-type}))
+                                  environment
+                                  (partition 3 bindings))]
+            (form-type environment (last inner-body)))
+
+          (= operator 'if)
+          ;; A malformed if falls through as no value, so that compilation
+          ;; reports the arity error rather than this reader.
+          (when (>= (count form) 4)
+            (branch-result-type "if"
+                                (form-type environment (nth form 2))
+                                (form-type environment (nth form 3))
+                                false false))
+
+          (= operator 'pointer-call)
+          (when (>= (count form) 4)
+            (:return-type (pointer-call-signature (nth form 2) (nth form 3))))
+
+          :else
+          (let [referring-namespace (get environment ::namespace)
+                qualified (names/resolve-name
+                           referring-namespace operator
+                           #(get @procedure-registry %))
+                external (get @external-registry (str operator))]
+            (if qualified
+              (:return-type (get @procedure-registry qualified))
+              (:return-type external))))))
     :else nil))
+
+(deftest test-form-type
+  (let [environment {'integer {:type :i64}
+                     'narrow {:type :i32}
+                     'single {:type :f32}
+                     'ratio {:type :f64}
+                     'flag {:type :boolean}
+                     'pointer {:type :ptr}}]
+    (testing "a literal"
+      (is (= :i64 (form-type environment 1)))
+      (is (= :f64 (form-type environment 1.5)))
+      (is (= :boolean (form-type environment true)))
+      (is (= :ptr (form-type environment "text"))))
+    (testing "a name reads its type from the environment"
+      (is (= :i32 (form-type environment 'narrow))))
+    (testing "an operand-typed form takes the first operand type"
+      (is (= :f32 (form-type environment '(* single single))))
+      (is (= :f64 (form-type environment '(sqrt ratio))))
+      (is (= :i64 (form-type environment '(max integer integer)))))
+    (testing "a fixed result type"
+      (is (= :boolean (form-type environment '(< integer integer))))
+      (is (= :i32 (form-type environment '(to-i32 integer))))
+      (is (= :f64 (form-type environment '(to-float integer))))
+      (is (= :ptr (form-type environment '(pointer-add pointer 8)))))
+    (testing "a memory access takes the element type"
+      (is (= :f64 (form-type environment '(load :f64 pointer))))
+      (is (= :i32 (form-type environment '(buffer-get pointer :i32 integer)))))
+    (testing "a form that produces no value"
+      (is (nil? (form-type environment '(println "text"))))
+      (is (nil? (form-type environment '(store :i64 pointer integer))))
+      (is (nil? (form-type environment '(set integer integer))))
+      (is (nil? (form-type environment '(when flag (set integer 1))))))
+    (testing "a let reads its body in the environment of its bindings"
+      (is (= :f32 (form-type environment '(let [value :f32 single] value)))))
+    (testing "an if produces the type both arms agree on"
+      (is (= :i64 (form-type environment '(if flag 1 2))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"same type"
+                            (form-type environment '(if flag 1 2.0))))
+      (is (nil? (form-type environment
+                           '(if flag (set integer 1) (set integer 2))))))
+    (testing "an untyped compiler form is refused rather than read as a call"
+      (with-redefs [compiler-forms (conj compiler-forms 'mystery)]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No type rule"
+                              (form-type environment '(mystery 1))))))
+    (testing "a malformed pointer-call has no type rather than an error"
+      (is (nil? (form-type environment '(pointer-call pointer [:i64])))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Untyped let bindings
+;;;
+;;; A let binding is written [name type value] or [name value]. The short form
+;;; is elaborated into the typed one at macroexpansion, so codegen,
+;;; form-type and the stored AST read a single shape and a type is
+;;; inferred exactly once.
+;;; ---------------------------------------------------------------------------
+
+(defn- binding-groups
+  "Splits a let binding vector into [name annotated-type value-form] triples,
+  with a nil annotated-type for a binding written without a type. A keyword in
+  the second slot is the declared type, because clodin types are the only
+  keywords a binding can hold, so any other second element is the value form."
+  [bindings]
+  (when-not (vector? bindings)
+    (throw (ex-info "let expects a vector of bindings" {:bindings bindings})))
+  (loop [index 0 groups []]
+    (if (>= index (count bindings))
+      groups
+      (let [name (nth bindings index)
+            annotated? (and (< (inc index) (count bindings))
+                            (keyword? (nth bindings (inc index))))
+            value-index (if annotated? (+ index 2) (inc index))]
+        (when-not (symbol? name)
+          (throw (ex-info (str "let binding name must be a symbol, got "
+                               (pr-str name))
+                          {:bindings bindings :name name})))
+        (when (>= value-index (count bindings))
+          (throw (ex-info (str "let binding " name " needs a value: write"
+                               " [name value] or [name type value]")
+                          {:bindings bindings :name name})))
+        (recur (inc value-index)
+               (conj groups [name (when annotated? (nth bindings (inc index)))
+                             (nth bindings value-index)]))))))
+
+(deftest test-binding-groups
+  (testing "a typed binding is a name, type, value triple"
+    (is (= '[[value :i64 1]] (binding-groups '[value :i64 1]))))
+  (testing "an untyped binding has no declared type"
+    (is (= '[[value nil 1]] (binding-groups '[value 1]))))
+  (testing "typed and untyped bindings mix"
+    (is (= '[[a :i64 1] [b nil 2.0] [c :ptr (stack-allocate 8 8)]]
+           (binding-groups '[a :i64 1 b 2.0 c :ptr (stack-allocate 8 8)]))))
+  (testing "a keyword inside the value form is not a type"
+    (is (= '[[value nil (load :i64 pointer)]]
+           (binding-groups '[value (load :i64 pointer)]))))
+  (testing "an incomplete binding is an error"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"needs a value"
+                          (binding-groups '[value 1 other])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"needs a value"
+                          (binding-groups '[value :i64])))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must be a symbol"
+                          (binding-groups '[:i64 1])))))
+
+(declare elaborate-form)
+
+(defn- elaborate-let-bindings
+  "Elaborates the bindings of one let inside out: a value form is elaborated
+  before the binding that holds it, an untyped binding takes the type of its
+  elaborated value, and the next binding sees it. Returns [bindings
+  environment], where bindings is the flat name, type, value vector the form
+  needs and environment maps every bound name to its type for the body.
+
+  A name whose type was inferred is marked with :inferred metadata, so a
+  later mismatch can say that the type is nowhere in the source."
+  [environment bindings]
+  (loop [groups (binding-groups bindings) typed [] environment environment]
+    (if-let [[name annotated-type value-form] (first groups)]
+      (let [value-form (elaborate-form environment value-form)
+            type (or annotated-type (form-type environment value-form))]
+        (when-not type
+          (throw (ex-info (str "Cannot infer the type of the let binding " name
+                               ": its initial value " (pr-str value-form)
+                               " produces no value")
+                          {:name name :value-form value-form})))
+        (recur (rest groups)
+               (conj typed (if annotated-type
+                             name
+                             (vary-meta name assoc :inferred true))
+                     type value-form)
+               (assoc environment name {:type type
+                                        :inferred? (not annotated-type)})))
+      [typed environment])))
+
+(deftest test-elaborate-let-bindings
+  (testing "an untyped binding takes the type of its value"
+    (is (= '[value :i64 1] (first (elaborate-let-bindings {} '[value 1])))))
+  (testing "a later binding sees the type of an earlier one"
+    (is (= '[first-value :i64 1 second-value :i64 first-value]
+           (first (elaborate-let-bindings {}
+                                           '[first-value 1 second-value first-value])))))
+  (testing "the parameter types are visible"
+    (is (= '[root :f64 (sqrt value)]
+           (first (elaborate-let-bindings {'value {:type :f64}}
+                                          '[root (sqrt value)])))))
+  (testing "a declared type is kept"
+    (is (= '[value :f32 (to-f32 1.0)]
+           (first (elaborate-let-bindings {} '[value :f32 (to-f32 1.0)])))))
+  (testing "the returned environment types every bound name"
+    (is (= {'value {:type :boolean :inferred? true}}
+           (second (elaborate-let-bindings {} '[value (< 1 2)])))))
+  (testing "an inferred name is marked and a declared one is not"
+    (let [[bindings _environment]
+          (elaborate-let-bindings {} '[inferred 1 declared :i64 2])]
+      (is (true? (:inferred (meta (nth bindings 0)))))
+      (is (nil? (:inferred (meta (nth bindings 3)))))))
+  (testing "a value that produces no value has no type to infer"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot infer the type"
+                          (elaborate-let-bindings {} '[value (when true 1)])))))
+
+(defn- elaborate-form
+  "Returns form with every let binding typed, recursively. A binding written
+  without a type is given the type of its initial value; an already typed
+  binding keeps its declared type, so elaboration is idempotent. Everything
+  downstream reads (let [name type value] ...) only."
+  [environment form]
+  (if-not (seq? form)
+    form
+    (let [operator (first form)
+          elaborated (if (= operator 'let)
+                       (let [[bindings environment]
+                             (elaborate-let-bindings environment (second form))]
+                         (apply list 'let bindings
+                                (map #(elaborate-form environment %)
+                                     (drop 2 form))))
+                       (apply list operator
+                              (map #(elaborate-form environment %)
+                                   (rest form))))]
+      (if (meta form) (with-meta elaborated (meta form)) elaborated))))
+
+(deftest test-elaborate-form
+  (testing "an untyped binding is given the type of its value"
+    (is (= '(let [value :i64 1] value)
+           (elaborate-form {} '(let [value 1] value)))))
+  (testing "a typed binding is left alone"
+    (is (= '(let [value :i64 start] value)
+           (elaborate-form {'start {:type :i64}}
+                           '(let [value :i64 start] value)))))
+  (testing "nested lets and branches are elaborated"
+    (is (= '(if flag (let [value :i64 1] value) (let [ratio :f64 0.5] ratio))
+           (elaborate-form {'flag {:type :boolean}}
+                           '(if flag
+                              (let [value 1] value)
+                              (let [ratio 0.5] ratio))))))
+  (testing "elaboration is idempotent"
+    (is (= (elaborate-form {} '(let [value 1] value))
+           (elaborate-form {} (elaborate-form {} '(let [value 1] value))))))
+  (testing "every other form is traversed structurally"
+    (is (= '(< (load :i64 pointer) (let [limit :i64 8] limit))
+           (elaborate-form {'pointer {:type :ptr}}
+                           '(< (load :i64 pointer) (let [limit 8] limit)))))))
 
 ;;; Procedure -> bitcode
 ;;; ---------------------------------------------------------------------------
@@ -2053,7 +2335,7 @@
     entry))
 
 (defn- inference-environment
-  "The environment expression-type resolves names in: the parameters plus the
+  "The environment form-type resolves names in: the parameters plus the
   namespace the body is written in, which unqualified calls and global
   references resolve against."
   [referring-namespace param-names param-types]
@@ -2064,7 +2346,7 @@
 (defn- infer-return-type
   "The return type inferred from an entry's AST, or nil for a void body."
   [entry]
-  (expression-type (inference-environment (:namespace entry)
+  (form-type (inference-environment (:namespace entry)
                                           (:param-names entry)
                                           (:param-types entry))
                    (last (:ast entry))))
@@ -2227,10 +2509,14 @@
                          (pr-str explicit-return-type))
                     {:procedure name :return-type explicit-return-type})))
   (let [environment (inference-environment namespace param-names param-types)
+        ;; An untyped let binding is given the type of its initial value here,
+        ;; once, so the return type inference below, the stored AST and codegen
+        ;; all read the same typed forms.
+        body-forms (mapv #(elaborate-form environment %) body-forms)
         ;; A declared return type is never inferred, and :void means the body
         ;; is a statement, so there is no value to infer from.
         inferred (when-not explicit-return-type
-                   (expression-type environment (last body-forms)))
+                   (form-type environment (last body-forms)))
         return-type (if (= :void explicit-return-type)
                       nil
                       (or explicit-return-type inferred))
@@ -2811,13 +3097,6 @@
 ;;; Compilation entry point (macro)
 ;;; ---------------------------------------------------------------------------
 
-(def ^:private compiler-forms
-  "The names the compiler lowers itself. A definition may shadow one, because
-  an unqualified reference always means the form, so a procedure or global
-  with one of these names is reachable only by its qualified name."
-  '#{+ - * / < <= > >= = if when while let set load store pointer-add
-     buffer-get buffer-set to-pointer to-float to-f32 to-i32 to-i64 sqrt abs
-     min max print println stack-allocate pointer-call})
 
 (defn- defvar-form
   "Parses a defvar form, registers the global through define-var! and returns
@@ -2951,8 +3230,9 @@
   Pointers are declared as :ptr. Memory can be read and written with
   (load :i64 pointer) and (store :i64 pointer value).
 
-  Locals are introduced with (let [name type value ...] body...) and
-  mutated with (set name value). Loops are written with
+  Locals are introduced with (let [name value ...] body...) and mutated with
+  (set name value); a binding may declare its type as (let [name type value
+  ...]), which is then checked instead of inferred. Loops are written with
   (while condition body...)."
   [name params & body]
   (defproc-form (str *ns*) name params body))
@@ -3302,7 +3582,7 @@
   (let [scratch :ptr (stack-allocate 32 16)]
     (sprintf scratch "value=%ld" value)))
 
-;; No declared return type, so the :ptr comes from expression-type. The block
+;; No declared return type, so the :ptr comes from form-type. The block
 ;; itself is dead once the call returns, so only its type is checked.
 (defproc stack-scratch-returned-address []
   (stack-allocate 8 8))

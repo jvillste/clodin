@@ -4,9 +4,32 @@ Open work only, plus the decisions that constrain it. Anything that describes
 what the code already does lives in the code and its docstrings, so this file
 cannot drift out of sync with it.
 
+## Type inference
+
+Untyped `let` bindings are elaborated at macroexpansion (`elaborate-form`), so
+an inferred type is written into the form once and codegen, return-type
+inference and the stored AST agree. `form-type` is the single type rule: a
+compiler form cannot be lowered without an entry in `form-type-rules` or
+`form-type-specials`, because `form-type` refuses to read one as a procedure
+call. What is left:
+
+- [ ] Decide whether a typed HIR is ever needed.
+
+  Only a feature that transforms a tree needs one: `return`/`noreturn`,
+  expected-type propagation for literals, inlining, `for` lowering, aggregate
+  types. Inference itself does not need a HIR, and a second traversal is
+  cheap: measured on 1000 procedures, the whole front end is 180 ms of a
+  325 ms registration, and 340 ms of `:O3` and JIT follow on the first call,
+  so doubling the walk stays well below the planned speedups. Build it on top
+  of `form-type`, never beside it, or there will be two rule sets again.
+
 ## Standing decisions
 
 Constraints for anything new. Changing one is a deliberate step, not a detail.
+
+- Inference is elaboration: an untyped form is rewritten into a typed one at
+  macroexpansion, so codegen never infers. Nothing downstream may gain a type
+  rule that elaboration does not share.
 
 - Two build modes: `:monolithic` relinks one module per change, `:reloadable`
   gives each procedure a stub so a redefinition reaches callers that are

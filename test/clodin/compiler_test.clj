@@ -120,6 +120,32 @@
         (set sum (+ sum square)))
       (set index (+ index 1)))
     sum))
+(defproc inferred-let-sum [limit :i64]
+  (let [sum 0
+        index 0]
+    (while (< index limit)
+      (set sum (+ sum index))
+      (set index (+ index 1)))
+    sum))
+
+(defproc inferred-let-load [pointer :ptr]
+  (let [first-value (load :i64 pointer)
+        second-value (load :i64 (pointer-add pointer 8))]
+    (+ first-value second-value)))
+
+(defproc inferred-let-branch [flag :boolean]
+  (let [chosen (if flag 1 2)]
+    chosen))
+
+(defproc inferred-let-mixed [start :i64]
+  (let [value start
+        half :f64 0.5]
+    (* (to-float value) half)))
+
+(defproc inferred-let-call [value :f64]
+  (let [root (sqrt value)]
+    root))
+
 
 (defproc sqrt-of [x :f64]
   (sqrt x))
@@ -291,6 +317,46 @@
   (testing "a let inside a while is hoisted and reused"
     (is (= 14 (sum-squares 4)))
     (is (= 0 (sum-squares 0)))))
+(deftest test-inferred-let-bindings
+  (testing "a binding written without a type takes the type of its value"
+    (is (= 10 (inferred-let-sum 5)))
+    (is (= 3.0 (inferred-let-call 9.0)))
+    (is (= 1 (inferred-let-branch true)))
+    (is (= 2 (inferred-let-branch false)))
+    (is (= 4.0 (inferred-let-mixed 8))))
+  (testing "an inferred binding can be set inside a loop"
+    (is (= 0 (inferred-let-sum 0)))
+    (is (= 45 (inferred-let-sum 10))))
+  (testing "a typed and an untyped binding can share one vector"
+    (is (= :f64 (:return-type (get @compiler/procedure-registry
+                                    "clodin.compiler-test/inferred-let-mixed")))))
+  (testing "an inferred binding can hold a loaded value"
+    (let [arena (Arena/ofShared)
+          buffer (.allocate arena 16)]
+      (try
+        (.setAtIndex buffer ValueLayout/JAVA_LONG 0 5)
+        (.setAtIndex buffer ValueLayout/JAVA_LONG 1 7)
+        (is (= 12 (inferred-let-load buffer)))
+        (finally
+          (.close arena)))))
+  (testing "the stored AST carries the inferred type"
+    (is (= '[(let [chosen :i64 (if flag 1 2)] chosen)]
+           (:ast (get @compiler/procedure-registry
+                      "clodin.compiler-test/inferred-let-branch")))))
+  (testing "a value that produces no value cannot be inferred"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot infer the type"
+                          (compiler/define-proc!
+                           "clodin.compiler-test" "inferred-let-void-value" [] []
+                           '[(let [value (when true 1)] value)] :i64 false)))))
+
+(deftest test-inferred-binding-mismatch-message
+  (testing "setting an inferred binding to another type names the inference"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"inferred from its initial value"
+         (compiler/define-proc!
+          "clodin.compiler-test" "inferred-set-wrong-type" [] []
+          '[(let [value 1] (set value 2.0))] nil false)))))
+
 
 (defproc if-choose [a :i64 b :i64]
   (if (< a b) a b))
