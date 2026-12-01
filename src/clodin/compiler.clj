@@ -74,8 +74,15 @@
   (to-float x) converts an integer to a 64 bit float and (to-f32 x)
   converts an integer or a 64 bit float to a 32 bit float. (to-i32 x)
   truncates a 64 bit integer to 32 bits and (to-i64 x) sign extends a 32 bit
-  integer to 64 bits. Float literals are 64 bit, so f32 constants are written
-  (to-f32 1.0e-9).
+  integer to 64 bits.
+
+  A numeric literal has no type of its own: it is read as the type its position
+  expects, so (let [x :i32 1] ...), (add x 1) and (defproc f [] :i32 7) need
+  no cast, and a literal :f32 position takes 1.0e-9 as written. A literal that
+  does not fit the expected type is an error, never a truncation. Integers and
+  floats still do not cross implicitly, so (to-float 1) and (to-f32 1) remain
+  the only way to turn an integer literal into a float, and a literal that the
+  surrounding form does not type falls back to :i64 or :f64.
 
   (if condition then else) is a real branch, like Clojure's if: only the taken
   arm runs, so an arm may have side effects. In value position both arms must
@@ -362,6 +369,19 @@
           [state [] []]
           operand-forms))
 
+(defn- compile-operands-as
+  "Compiles operand forms in positions that expect a type, so a literal
+  argument can adopt a parameter's type. expected-types is nil or a sequence;
+  a missing entry means that operand has no expectation."
+  [state environment operand-forms expected-types]
+  (reduce (fn [[state values types] index]
+            (let [[state value type]
+                  (compile-expression state environment (nth operand-forms index)
+                                      (get expected-types index))]
+              [state (conj values value) (conj types type)]))
+          [state [] []]
+          (range (count operand-forms))))
+
 (defn- reference-global
   "Returns the module-level global value for a clodin global name. The
   procedure module only declares the symbol; the storage lives in the
@@ -457,17 +477,113 @@
   [type]
   (#{:f64 :f32} type))
 
+(defn- integer-type?
+  [type]
+  (#{:i64 :i32} type))
+
+(defn- adaptable-literal?
+  "True when form is a numeric literal, which carries no type of its own and
+  so can be read as whatever type the surrounding form expects."
+  [form]
+  (or (integer? form) (float? form)))
+
+(defn- literal-fits?
+  "True when a literal can be read as type without losing information. An
+  integer fits :i64 or :i32 when the value is in that range and a float fits
+  :f64 or :f32. Integers and floats never cross: an integer literal does not
+  become a float without to-float, and the arithmetic forms likewise refuse
+  mixed int and float operands."
+  [form type]
+  (cond
+    (integer? form) (and (integer-type? type)
+                         (case type
+                           :i64 (and (<= Long/MIN_VALUE form)
+                                     (<= form Long/MAX_VALUE))
+                           :i32 (and (<= Integer/MIN_VALUE form)
+                                     (<= form Integer/MAX_VALUE))))
+    (float? form) (float-type? type)
+    :else false))
+
+(deftest test-literal-fits
+  (testing "an integer literal fits the integer types it is in range for"
+    (is (literal-fits? 0 :i64))
+    (is (literal-fits? -1 :i32))
+    (is (literal-fits? Integer/MAX_VALUE :i32))
+    (is (not (literal-fits? (inc Integer/MAX_VALUE) :i32)))
+    (is (literal-fits? Integer/MIN_VALUE :i32))
+    (is (not (literal-fits? (dec Integer/MIN_VALUE) :i32)))
+    (is (literal-fits? Long/MAX_VALUE :i64))
+    (is (not (literal-fits? (inc (bigint Long/MAX_VALUE)) :i64))))
+  (testing "a float literal fits only the float types"
+    (is (literal-fits? 1.5 :f32))
+    (is (literal-fits? 1.5 :f64))
+    (is (not (literal-fits? 1.5 :i64))))
+  (testing "an integer literal does not become a float"
+    (is (not (literal-fits? 1 :f64)))
+    (is (not (literal-fits? 1 :f32))))
+  (testing "a literal does not fit a non numeric type"
+    (is (not (literal-fits? 1 :ptr)))
+    (is (not (literal-fits? 1 :boolean)))))
+
+(defn- retype-literal
+  "Returns [value type] for a numeric literal read as target-type, or nil
+  when form is not a literal or does not fit. Used to unify the operands of
+  arithmetic, comparisons and min/max, where a literal has to follow the type
+  the other operands settle on."
+  [context form target-type]
+  (cond
+    (and (integer? form) (literal-fits? form target-type))
+    [(llvm/const-int-of-type context target-type form) target-type]
+
+    (and (float? form) (literal-fits? form target-type))
+    [(llvm/const-real context target-type form) target-type]
+
+    :else nil))
+
+(defn- compile-unified-operands
+  "Compiles operands that must all share one type, which is what arithmetic,
+  comparisons and min/max require.
+
+  A numeric literal has no type of its own, so it follows the other operands:
+  the type of the first operand that is not a literal decides, then
+  expected-type decides when every operand is a literal, and 64 bit integers
+  are the fallback. A literal that does not fit is left as it is, so the
+  caller reports a mixed operand type rather than a silent narrowing."
+  [state environment operand-forms expected-type]
+  (let [[state values types] (compile-operands state environment operand-forms)
+        target (or (some (fn [[operand-form operand-type]]
+                           (when-not (adaptable-literal? operand-form)
+                             operand-type))
+                         (map vector operand-forms types))
+                   expected-type
+                   (first types))
+        [values types]
+        (reduce (fn [[values types] [index operand-form]]
+                  (if (adaptable-literal? operand-form)
+                    (if-let [[value retyped]
+                             (retype-literal (:context state) operand-form target)]
+                      [(assoc values index value) (assoc types index retyped)]
+                      [values types])
+                    [values types]))
+                  [(vec values) (vec types)]
+                  (map-indexed vector operand-forms))]
+    [state values types]))
+
 (defn- compile-arithmetic
   "Compiles a variadic arithmetic form by folding llvm binary operations
-  left to right. All operands must have the same type."
-  [state environment operator operand-forms]
+  left to right. Every operand must end up with one type: a numeric literal
+  follows the type the other operands settle on, which is what lets
+  (+ total 1) work against an :i32 total and (* 2 value) work the other way
+  round."
+  [state environment operator operand-forms expected-type]
   (when (< (count operand-forms) 2)
     (throw (ex-info (str "Arithmetic operator " operator " needs at least 2 operands")
                     {:operator operator})))
-  (let [[state values types] (compile-operands state environment operand-forms)
+  (let [[state values types]
+        (compile-unified-operands state environment operand-forms expected-type)
         distinct-types (distinct types)]
     (when-not (= 1 (count distinct-types))
-      (throw (ex-info (str "Mixed operand types " distinct-types
+      (throw (ex-info (str "Mixed operand types " (vec distinct-types)
                            " for operator " operator)
                       {:operator operator :types types})))
     (let [type (first distinct-types)
@@ -575,10 +691,12 @@
 (defn- compile-procedure-call
   "Compiles a call to another clodin procedure by its qualified name. The call
   is emitted as a direct llvm call inside the JIT module, so the jvm is not
-  involved when native procedures call each other."
+  involved when native procedures call each other. An argument is compiled
+  expecting the parameter's type, so a literal can be passed without a cast."
   [state environment qualified-name argument-forms]
-  (let [[state argument-values argument-types]
-        (compile-operands state environment argument-forms)]
+  (let [param-types (:param-types (get @procedure-registry qualified-name))
+        [state argument-values argument-types]
+        (compile-operands-as state environment argument-forms param-types)]
     (emit-procedure-call state qualified-name argument-values argument-types)))
 
 (defn- promote-variadic-argument
@@ -611,7 +729,7 @@
                        :param-types param-types
                        :varargs? varargs?})))
     (let [[state argument-values argument-types]
-          (compile-operands state environment argument-forms)
+          (compile-operands-as state environment argument-forms param-types)
           [state argument-values argument-types]
           (if varargs?
             (reduce (fn [[state values types] index]
@@ -709,14 +827,16 @@
 (defn- compile-min-or-max
   "Compiles (min a b ...) and (max a b ...), folding the operands left to
   right. Floats lower to llvm.minnum/llvm.maxnum; integers to
-  llvm.smin/llvm.smax. All operands must have the same type."
-  [state environment operator operand-forms]
+  llvm.smin/llvm.smax. Every operand must end up with one type, and a numeric
+  literal follows the type the other operands settle on."
+  [state environment operator operand-forms expected-type]
   (when (< (count operand-forms) 2)
     (throw (ex-info (str operator " needs at least 2 operands") {:operator operator})))
-  (let [[state values types] (compile-operands state environment operand-forms)
+  (let [[state values types]
+        (compile-unified-operands state environment operand-forms expected-type)
         distinct-types (distinct types)]
     (when-not (= 1 (count distinct-types))
-      (throw (ex-info (str "Mixed operand types " distinct-types
+      (throw (ex-info (str "Mixed operand types " (vec distinct-types)
                            " for operator " operator)
                       {:operator operator :types types})))
     (let [argument-type (first distinct-types)
@@ -846,7 +966,7 @@
         [state pointer-value pointer-type]
         (compile-expression state environment pointer-form)
         [state stored-value stored-type]
-        (compile-expression state environment value-form)]
+        (compile-expression state environment value-form element-type)]
     (when-not (= :ptr pointer-type)
       (throw (ex-info (str "store expects a :ptr pointer, got " pointer-type)
                       {:type pointer-type})))
@@ -940,7 +1060,7 @@
         (throw (ex-info (str "buffer-set expects an integer index, got " index-type)
                         {:type index-type})))
       (let [[state stored-value stored-type]
-            (compile-expression state environment value-form)]
+            (compile-expression state environment value-form type)]
         (when-not (= type stored-type)
           (throw (ex-info (str "buffer-set expects a " type " value, got " stored-type)
                           {:element-type type :value-type stored-type})))
@@ -1161,7 +1281,7 @@
                       {:param-types param-types
                        :argument-count (count argument-forms)})))
     (let [[state argument-values argument-types]
-          (compile-operands state environment argument-forms)]
+          (compile-operands-as state environment argument-forms param-types)]
       (when-not (= argument-types param-types)
         (throw (ex-info (str "Argument types " argument-types
                              " do not match pointer-call parameters " param-types)
@@ -1201,7 +1321,7 @@
                                       {:name name})))
                     (llvm/type-for (:context state) type)
                     (let [[state value value-type]
-                          (compile-expression state environment value-form)]
+                          (compile-expression state environment value-form type)]
                       (when-not (= type value-type)
                         ;; A declared type is the user's, so a mismatch is their
                         ;; error. An inferred type came from form-type, so a
@@ -1244,7 +1364,8 @@
           (throw (ex-info (str "Cannot set the function parameter " name
                                "; parameters are raw llvm values, not stack slots")
                           {:name name})))
-        (let [[state value value-type] (compile-expression state environment value-form)]
+        (let [[state value value-type]
+              (compile-expression state environment value-form (:type local))]
           (when-not (= (:type local) value-type)
             (throw (ex-info (str "Cannot set " name " of type " (:type local)
                                  " to a value of type " (type-name value-type)
@@ -1255,7 +1376,8 @@
           [state nil nil]))
       (if-let [qualified (resolve-global-name (:namespace state) name)]
         (let [global-type (globals/global-type qualified)
-              [state value value-type] (compile-expression state environment value-form)]
+              [state value value-type]
+              (compile-expression state environment value-form global-type)]
           (when-not (= global-type value-type)
             (throw (ex-info (str "Cannot set global " name " of type " global-type
                                  " to a value of type " (type-name value-type))
@@ -1314,15 +1436,17 @@
 
 (defn- compile-comparison
   "Compiles a binary comparison into an llvm icmp or fcmp instruction.
-  The result is a :boolean."
-  [state environment operator operand-forms]
+  The result is a :boolean. Both operands must end up with one type, and a
+  numeric literal follows the type the other operand settles on."
+  [state environment operator operand-forms expected-type]
   (when-not (= 2 (count operand-forms))
     (throw (ex-info (str "Comparison " operator " needs exactly 2 operands")
                     {:operator operator})))
-  (let [[state values types] (compile-operands state environment operand-forms)
+  (let [[state values types]
+        (compile-unified-operands state environment operand-forms expected-type)
         distinct-types (distinct types)]
     (when-not (= 1 (count distinct-types))
-      (throw (ex-info (str "Mixed operand types " distinct-types
+      (throw (ex-info (str "Mixed operand types " (vec distinct-types)
                            " for comparison " operator)
                       {:operator operator :types types})))
     (let [type (first distinct-types)
@@ -1406,8 +1530,11 @@
   An arm that ends in a terminator, such as an early return, never reaches the
   join block. It contributes no incoming phi value, and its type is compatible
   with the other arm's. If both arms terminate, the whole form diverges and the
-  join block is marked unreachable."
-  [state environment expression value-needed?]
+  join block is marked unreachable.
+
+  A value arm is compiled expecting expected-type, so an arm that is a literal
+  can adopt the type the surrounding form wants."
+  [state environment expression value-needed? expected-type]
   (when-not (= 4 (count expression))
     (throw (ex-info "if expects (if condition then else)" {:expression expression})))
   (let [[condition-form then-form else-form] (rest expression)
@@ -1422,7 +1549,11 @@
     (llvm/append-block function join-block)
     (llvm/build-cond-br builder condition-value then-block else-block)
     (llvm/position-at-end builder then-block)
-    (let [compile-arm (if value-needed? compile-expression compile-statement)
+    (let [compile-arm (if value-needed?
+                        (fn [arm-state arm-environment arm-form]
+                          (compile-expression arm-state arm-environment arm-form
+                                              expected-type))
+                        compile-statement)
           [then-state then-value then-type]
           (compile-arm (assoc state :current-block then-block) environment then-form)
           _ (llvm/position-at-end builder else-block)
@@ -1552,46 +1683,78 @@
             [state nil nil]))))))
 
 (defn- compile-expression
-  [state environment expression]
-  (cond
-    (integer? expression) [state (llvm/const-int (:context state) expression) :i64]
-    (float? expression) [state (llvm/const-real (:context state) :f64 expression) :f64]
-    (boolean? expression) [state (llvm/const-int-of-type (:context state) :boolean
-                                                         (if expression 1 0))
-                           :boolean]
-    (string? expression) (compile-string-literal state expression)
-    (symbol? expression) (compile-local-reference state environment expression)
-    (seq? expression)
-    (let [operator (first expression)
-          {:keys [context module builder arena] :as state} state]
-      (cond
-        (#{'+ '- '* '/} operator) (compile-arithmetic state environment operator (rest expression))
-        (#{'< '<= '> '>= '=} operator) (compile-comparison state environment operator (rest expression))
-        (= operator 'to-float) (compile-to-float state environment expression)
-        (= operator 'to-f32) (compile-to-f32 state environment expression)
-        (= operator 'to-i32) (compile-to-i32 state environment expression)
-        (= operator 'to-i64) (compile-to-i64 state environment expression)
-        (= operator 'sqrt) (compile-sqrt state environment expression)
-        (= operator 'abs) (compile-abs state environment expression)
-        (#{'min 'max} operator) (compile-min-or-max state environment operator (rest expression))
-        (= operator 'load) (compile-load state environment expression)
-        (= operator 'store) (compile-store state environment expression)
-        (= operator 'pointer-add) (compile-pointer-add state environment expression)
-        (= operator 'buffer-get) (compile-buffer-get state environment expression)
-        (= operator 'buffer-set) (compile-buffer-set state environment expression)
-        (= operator 'to-pointer) (compile-to-pointer state environment expression)
-        (= operator 'pointer-call) (compile-pointer-call state environment expression)
-        (= operator 'stack-allocate) (compile-stack-allocate state environment expression)
-        (= operator 'let) (compile-let state environment expression true)
-        (= operator 'set) (compile-set state environment expression)
-        (= operator 'print) (compile-print state environment expression false)
-        (= operator 'println) (compile-print state environment expression true)
-        (= operator 'if) (compile-if state environment expression true)
-        (= operator 'when) (compile-when state environment expression)
-        (= operator 'while) (compile-while state environment expression)
-        :else (compile-call state environment operator (rest expression))))
-    :else (throw (ex-info (str "Unsupported clodin expression: " expression)
-                          {:expression expression}))))
+  "Compiles one form and returns [state value type].
+
+  expected-type is the type the surrounding form wants, so that a numeric
+  literal, which has no type of its own, is read as that type instead of
+  64 bit. nil means no expectation, and everything that is not a literal is
+  compiled the same way either way. An integer literal that does not fit the
+  expected type is an error, so a narrowing never truncates silently."
+  ([state environment expression]
+   (compile-expression state environment expression nil))
+  ([state environment expression expected-type]
+   (cond
+     (integer? expression)
+     (cond
+       (and (integer-type? expected-type)
+            (not (literal-fits? expression expected-type)))
+       (throw (ex-info (str "The integer literal " expression " does not fit in "
+                            expected-type)
+                       {:literal expression :type expected-type}))
+
+       (integer-type? expected-type)
+       [state (llvm/const-int-of-type (:context state) expected-type expression)
+        expected-type]
+
+       :else
+       [state (llvm/const-int (:context state) expression) :i64])
+
+     (float? expression)
+     (let [type (if (float-type? expected-type) expected-type :f64)]
+       [state (llvm/const-real (:context state) type expression) type])
+
+     (boolean? expression) [state (llvm/const-int-of-type (:context state) :boolean
+                                                          (if expression 1 0))
+                            :boolean]
+     (string? expression) (compile-string-literal state expression)
+     (symbol? expression) (compile-local-reference state environment expression)
+     (seq? expression)
+     (let [operator (first expression)
+           {:keys [context module builder arena] :as state} state]
+       (cond
+         (#{'+ '- '* '/} operator)
+         (compile-arithmetic state environment operator (rest expression)
+                             expected-type)
+         (#{'< '<= '> '>= '=} operator)
+         (compile-comparison state environment operator (rest expression)
+                             expected-type)
+         (= operator 'to-float) (compile-to-float state environment expression)
+         (= operator 'to-f32) (compile-to-f32 state environment expression)
+         (= operator 'to-i32) (compile-to-i32 state environment expression)
+         (= operator 'to-i64) (compile-to-i64 state environment expression)
+         (= operator 'sqrt) (compile-sqrt state environment expression)
+         (= operator 'abs) (compile-abs state environment expression)
+         (#{'min 'max} operator)
+         (compile-min-or-max state environment operator (rest expression)
+                             expected-type)
+         (= operator 'load) (compile-load state environment expression)
+         (= operator 'store) (compile-store state environment expression)
+         (= operator 'pointer-add) (compile-pointer-add state environment expression)
+         (= operator 'buffer-get) (compile-buffer-get state environment expression)
+         (= operator 'buffer-set) (compile-buffer-set state environment expression)
+         (= operator 'to-pointer) (compile-to-pointer state environment expression)
+         (= operator 'pointer-call) (compile-pointer-call state environment expression)
+         (= operator 'stack-allocate) (compile-stack-allocate state environment expression)
+         (= operator 'let) (compile-let state environment expression true)
+         (= operator 'set) (compile-set state environment expression)
+         (= operator 'print) (compile-print state environment expression false)
+         (= operator 'println) (compile-print state environment expression true)
+         (= operator 'if) (compile-if state environment expression true expected-type)
+         (= operator 'when) (compile-when state environment expression)
+         (= operator 'while) (compile-while state environment expression)
+         :else (compile-call state environment operator (rest expression))))
+     :else (throw (ex-info (str "Unsupported clodin expression: " expression)
+                           {:expression expression})))))
 
 (defn- compile-body
   "Compiles the body expressions in order and returns the emitter state
@@ -1602,10 +1765,15 @@
   Every form but the last is compiled in statement position, because its value
   is discarded. value-needed? false does the same for the last form, for a body
   whose value is discarded too: a when or while body, or the body of a
-  procedure declared :void."
+  procedure declared :void.
+
+  expected-type is what the last form's value is wanted as, which a declared
+  return type supplies so that a literal body can be the return value."
   ([state environment body-forms]
    (compile-body state environment body-forms true))
   ([state environment body-forms value-needed?]
+   (compile-body state environment body-forms value-needed? nil))
+  ([state environment body-forms value-needed? expected-type]
    (let [last-index (dec (count body-forms))]
      (reduce (fn [state index]
                ;; Once a form has terminated the block, later forms are
@@ -1616,7 +1784,8 @@
                  (let [body-form (nth body-forms index)
                        [state value type]
                        (if (and value-needed? (= index last-index))
-                         (compile-expression state environment body-form)
+                         (compile-expression state environment body-form
+                                             expected-type)
                          (compile-statement state environment body-form))]
                    (assoc state :result-value value :return-type type))))
              (assoc state :result-value nil :return-type nil :terminated? false)
@@ -1635,7 +1804,7 @@
   [state environment expression]
   (let [operator (when (seq? expression) (first expression))]
     (cond
-      (= operator 'if) (compile-if state environment expression false)
+      (= operator 'if) (compile-if state environment expression false nil)
       (= operator 'let) (compile-let state environment expression false)
       :else (let [[state _value _type] (compile-expression state environment expression)]
               [state nil nil]))))
@@ -1728,7 +1897,14 @@
           (contains? form-type-rules operator)
           (let [rule (get form-type-rules operator)]
             (if (= :operand rule)
-              (form-type environment (second form))
+              ;; A literal operand has no type of its own, so the first
+              ;; operand that is not a literal decides, which is the same
+              ;; choice compile-unified-operands makes.
+              (or (some (fn [operand-form]
+                          (when-not (adaptable-literal? operand-form)
+                            (form-type environment operand-form)))
+                        (rest form))
+                  (form-type environment (second form)))
               rule))
 
           (= operator 'load) (second form)
@@ -1780,10 +1956,13 @@
       (is (= :ptr (form-type environment "text"))))
     (testing "a name reads its type from the environment"
       (is (= :i32 (form-type environment 'narrow))))
-    (testing "an operand-typed form takes the first operand type"
+    (testing "an operand-typed form takes the first non literal operand type"
       (is (= :f32 (form-type environment '(* single single))))
       (is (= :f64 (form-type environment '(sqrt ratio))))
-      (is (= :i64 (form-type environment '(max integer integer)))))
+      (is (= :i64 (form-type environment '(max integer integer))))
+      (is (= :i32 (form-type environment '(* 2 narrow))))
+      (is (= :i32 (form-type environment '(+ narrow 1))))
+      (is (= :i64 (form-type environment '(+ 1 2)))))
     (testing "a fixed result type"
       (is (= :boolean (form-type environment '(< integer integer))))
       (is (= :i32 (form-type environment '(to-i32 integer))))
@@ -1998,7 +2177,8 @@
                                                      :value (llvm/get-param function index)
                                                      :kind :param}])
                                       param-names param-types (range)))
-            state (compile-body state environment body-forms (not statement-body?))
+            state (compile-body state environment body-forms
+                               (not statement-body?) return-type)
             result-value (:result-value state)
             effective-return-type (or return-type (:return-type state))]
         (when (and (not (:terminated? state))

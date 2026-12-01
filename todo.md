@@ -156,13 +156,6 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 
 - [ ] Add `for` as a macro that lowers to `let` + `while`.
 
-- [ ] Let an integer literal adapt to the expected type.
-
-  A Clojure literal is always `:i64`, so an `:i32` parameter needs an explicit
-  `(to-i32 1)`, which is why the print runtime has one. A literal that narrows
-  to the parameter or binding type would remove that class of cast. This is a
-  typing change, so it belongs here rather than in the runtime.
-
 - [ ] Allow variadic pointer calls.
 
   `pointer-call` takes a fixed signature only, so a `:ptr` to `printf` cannot

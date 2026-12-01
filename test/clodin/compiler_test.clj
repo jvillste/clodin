@@ -146,6 +146,44 @@
   (let [root (sqrt value)]
     root))
 
+;;; Literal adaptation: a numeric literal takes the type of the position it is
+;;; written in, so no cast is needed for an :i32 or :f32 parameter.
+
+(defproc takes-i32 [value :i32]
+  value)
+(defproc takes-f32 [value :f32]
+  value)
+
+(defproc literal-in-let []
+  (let [narrow :i32 1]
+    (set narrow 2)
+    narrow))
+
+(defproc literal-in-call []
+  (takes-i32 7))
+
+(defproc literal-operands [value :i32]
+  (+ (* 2 value) (- 100 value)))
+
+(defproc literal-comparison [value :i32]
+  (< value 10))
+
+(defproc literal-f32-operand [value :f32]
+  (* value 0.5))
+
+(defproc literal-return-value [] :i32
+  7)
+
+(defproc literal-store [pointer :ptr]
+  (store :i32 pointer 42))
+
+(defproc literal-buffer-set [pointer :ptr]
+  (buffer-set pointer :i32 0 42))
+
+(defproc literal-if-arms [flag :boolean]
+  (let [chosen :i32 (if flag 1 2)]
+    chosen))
+
 
 (defproc sqrt-of [x :f64]
   (sqrt x))
@@ -356,6 +394,44 @@
          (compiler/define-proc!
           "clodin.compiler-test" "inferred-set-wrong-type" [] []
           '[(let [value 1] (set value 2.0))] nil false)))))
+
+(deftest test-literal-adaptation
+  (testing "a binding, an argument and a return value can be a literal"
+    (is (= 2 (literal-in-let)))
+    (is (= 7 (literal-in-call)))
+    (is (= 7 (literal-return-value)))
+    (is (= 1.5 (takes-f32 1.5))))
+  (testing "an arithmetic or comparison operand can be a literal"
+    (is (= 104 (literal-operands 4)))
+    (is (true? (literal-comparison 9)))
+    (is (false? (literal-comparison 10)))
+    (is (= 2.0 (literal-f32-operand 4.0))))
+  (testing "an if arm in a typed position can be a literal"
+    (is (= 1 (literal-if-arms true)))
+    (is (= 2 (literal-if-arms false))))
+  (testing "a stored or buffered element can be a literal"
+    (let [arena (Arena/ofShared)
+          buffer (.allocate arena 4)]
+      (try
+        (literal-store buffer)
+        (is (= 42 (.getAtIndex buffer ValueLayout/JAVA_INT 0)))
+        (literal-buffer-set buffer)
+        (is (= 42 (.getAtIndex buffer ValueLayout/JAVA_INT 0)))
+        (finally
+          (.close arena)))))
+  (testing "a literal that does not fit the expected type is an error"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"does not fit"
+         (compiler/define-proc! "clodin.compiler-test"
+                                "literal-that-does-not-fit" [] []
+                                '[(let [narrow :i32 3000000000] narrow)]
+                                nil false))))
+  (testing "an integer and a float still do not mix"
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"Mixed operand types"
+         (compiler/define-proc! "clodin.compiler-test"
+                                "literal-mixed-operands" [] []
+                                '[(+ 1 2.0)] nil false)))))
 
 
 (defproc if-choose [a :i64 b :i64]

@@ -30,7 +30,9 @@
 
 (defproc write-to-out [data :ptr length :i64] :void
   (if (null-pointer? clodin-write)
-    (write (to-i32 1) data length)
+    ;; 1 is the file descriptor for stdout, and the literal adapts to the
+    ;; :i32 parameter that write declares.
+    (write 1 data length)
     (pointer-call clodin-write [:ptr :i64] :void data length)))
 
 (defproc print-bytes [data :ptr length :i64] :void
