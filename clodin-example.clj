@@ -329,14 +329,17 @@
 ;; object oriented languages, there can be many type parameters and
 ;; they can be used at any positions in the procedure argument lists.
 
-(interface [IndexableCollection :T]
-  (set [indexable-collection :T
+(interface [IndexableCollection :Collection :Value]
+  (set [indexable-collection :Collection
         index :i64
-        value :T])
-  (get [indexable-collection :T
-        index :i64]))
+        value :Value]
+       :Void)
 
-(procedure update [indexable-collection [IndexableCollection :T]
+  (get [indexable-collection :Collection
+        index :i64]
+       :Value))
+
+(procedure update [indexable-collection [IndexableCollection :Collection :T]
                    index :i64]
   (set indexable-collection index
        (a-procedure (get indexable-collection index))))
@@ -369,3 +372,17 @@
     (convert-all from to)
     to)
   )
+
+;; field names as runctions and interfaces for structs
+
+(interface [SliceInterface [:Struct :T]]
+  (:pointer [struct :Struct]
+            [:T :*])
+
+  (:length [struct :Struct]
+           :i64))
+
+;; since fields take only one parameter the parameter for field names can be omitted
+(interface [SliceInterface [:T]]
+  (:pointer [:T :*])
+  (:length :i64))
