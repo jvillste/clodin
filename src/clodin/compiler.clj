@@ -55,8 +55,10 @@
 
   Every procedure and global is registered under a qualified name,
   namespace/name, and its native symbol carries the namespace too, as
-  namespace.name. A reference resolves to the namespace the procedure is
-  defined in first, then to clodin.core, so only core names are visible
+  namespace.name. A procedure name may have several overloads, selected by
+  parameter types and arity; each overload has its own registry key and
+  native symbol suffix. A reference resolves to the namespace the procedure
+  is defined in first, then to clodin.core, so only core names are visible
   without a namespace. A procedure that lives elsewhere is called by its
   qualified name:
 
@@ -151,7 +153,8 @@
                               MemoryLayout MemorySegment SymbolLookup ValueLayout)
            (java.lang.invoke MethodHandles MethodType)))
 
-(declare compile-expression compile-body compile-statement)
+(declare compile-expression compile-body compile-statement
+         form-type resolve-overload-for-forms)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Module state
@@ -622,10 +625,61 @@
   main."
   :qualified)
 
+(defn- procedure-entries-for-name
+  "The registry entries whose base qualified name is qualified-name, as
+  pairs of registry key and entry. Overloads share the base name but have a
+  unique registry key; a procedure with no overloads uses the base name as
+  its key."
+  [qualified-name]
+  (filter (fn [[key entry]]
+            (= qualified-name (or (:qualified-name entry) key)))
+          @procedure-registry))
+
+(defn- procedure-overloads
+  "Every registered overload of qualified-name, in registration order."
+  [qualified-name]
+  (mapv second (procedure-entries-for-name qualified-name)))
+
+(defn- param-types-slot
+  "A stable text form for a parameter type list, used in registry keys and
+  native symbol suffixes."
+  [param-types]
+  (let [type-names (map name param-types)]
+    (if (seq type-names)
+      (string/join "$" type-names)
+      "0")))
+
+(defn- find-overload-entry
+  "The [registry-key entry] for the overload with exactly param-types, or
+  nil when qualified-name has no such overload."
+  [qualified-name param-types]
+  (some (fn [[key entry]]
+          (when (= (vec param-types) (vec (:param-types entry)))
+            [key entry]))
+        (procedure-entries-for-name qualified-name)))
+
+(defn- procedure-overload-identity
+  "Returns [registry-key symbol-suffix existing-entry] for a definition.
+
+  The parameter types identify the overload. Redefining the same
+  parameter types reuses its key, native symbol suffix and stub; a new
+  parameter list gets a key and symbol suffix derived from the types. The
+  first overload of a name keeps the plain qualified name and native
+  symbol, so ordinary procedures and AOT entry points are unchanged."
+  [qualified-name param-types]
+  (if-let [[key entry] (find-overload-entry qualified-name param-types)]
+    [key (or (:symbol-suffix entry) "") entry]
+    (if (seq (procedure-entries-for-name qualified-name))
+      [(str qualified-name "#" (param-types-slot param-types))
+       (str "$" (param-types-slot param-types))
+       nil]
+      [qualified-name "" nil])))
+
 (defn- procedure-symbol
   "The native symbol for a procedure entry in the current symbol style."
   [entry]
-  (names/symbol-name (:namespace entry) (:name entry) *symbol-style*))
+  (str (names/symbol-name (:namespace entry) (:name entry) *symbol-style*)
+       (or (:symbol-suffix entry) "")))
 
 (def ^:dynamic *call-target*
   "How a call site names its callee: :stub in reloadable mode and :public for
@@ -659,19 +713,40 @@
   [name]
   (str name "$" (swap! body-counter inc)))
 
-(defn- emit-procedure-call
-  "Emits a call to an already resolved procedure with already compiled
-  arguments: checks the signature, records the callee for AOT selection and
-  re-emission, and returns [state value type].
+(defn- procedure-by-argument-types
+  "Resolves a procedure reference and already compiled argument types to one
+  overload. A single overload is returned even when the types do not match, so
+  the caller reports the usual signature error. A base name with several
+  overloads must match parameter types exactly."
+  [qualified-name argument-types]
+  (let [candidates (procedure-overloads qualified-name)
+        argument-types (vec argument-types)]
+    (cond
+      (seq candidates)
+      (or (some (fn [entry]
+                  (when (= argument-types (vec (:param-types entry)))
+                    entry))
+                candidates)
+          (when (= 1 (count candidates))
+            (first candidates))
+          (throw (ex-info (str "No overload of " qualified-name
+                               " accepts argument types " argument-types)
+                          {:procedure qualified-name
+                           :argument-types argument-types
+                           :candidates (mapv :param-types candidates)})))
 
-  compile-procedure-call compiles the argument forms first and delegates here,
-  and the print lowering calls it directly because its arguments are already
-  compiled."
-  [state qualified-name argument-values argument-types]
-  (let [procedure (get @procedure-registry qualified-name)]
-    (when-not procedure
-      (throw (ex-info (str "Unknown clodin procedure: " qualified-name)
-                      {:procedure qualified-name})))
+      :else
+      (or (get @procedure-registry qualified-name)
+          (throw (ex-info (str "Unknown clodin procedure: " qualified-name)
+                          {:procedure qualified-name}))))))
+
+(defn- emit-entry-call
+  "Emits a call to one resolved procedure entry with already compiled
+  arguments. Checks the signature, records the callee for AOT selection and
+  re-emission, and returns [state value type]."
+  [state procedure argument-values argument-types]
+  (let [qualified-name (or (:qualified-name procedure)
+                           (:registry-key procedure))]
     (when-not (= (count argument-values) (count (:param-types procedure)))
       (throw (ex-info (str "Procedure " qualified-name " expects "
                            (count (:param-types procedure))
@@ -690,24 +765,37 @@
                                           (:param-types procedure))
           callee (llvm/get-or-add-function module name-token callee-type)
           result (llvm/build-call builder callee-type callee argument-values arena)
+          callee-key (or (:registry-key procedure) qualified-name)
           state (assoc state :callees
-                       (assoc (:callees state) qualified-name
+                       (assoc (:callees state) callee-key
                               {:param-types (vec (:param-types procedure))
                                :return-type (:return-type procedure)}))]
       (if (:return-type procedure)
         [state result (:return-type procedure)]
         [state nil nil]))))
 
+(defn- emit-procedure-call
+  "Emits a call to a procedure reference and already compiled arguments.
+
+  compile-procedure-call compiles the argument forms first and delegates
+  here, and the print lowering calls it directly because its arguments are
+  already compiled."
+  [state qualified-name argument-values argument-types]
+  (emit-entry-call state
+                   (procedure-by-argument-types qualified-name argument-types)
+                   argument-values argument-types))
+
 (defn- compile-procedure-call
-  "Compiles a call to another clodin procedure by its qualified name. The call
-  is emitted as a direct llvm call inside the JIT module, so the jvm is not
-  involved when native procedures call each other. An argument is compiled
-  expecting the parameter's type, so a literal can be passed without a cast."
+  "Compiles a call to another clodin procedure. The overload is selected from
+  the argument forms, then every argument is compiled expecting the selected
+  parameter's type, so a literal can be passed without a cast."
   [state environment qualified-name argument-forms]
-  (let [param-types (:param-types (get @procedure-registry qualified-name))
+  (let [procedure (resolve-overload-for-forms environment qualified-name
+                                              argument-forms)
+        param-types (:param-types procedure)
         [state argument-values argument-types]
         (compile-operands-as state environment argument-forms param-types)]
-    (emit-procedure-call state qualified-name argument-values argument-types)))
+    (emit-entry-call state procedure argument-values argument-types)))
 
 (defn- promote-variadic-argument
   "Applies the C default argument promotion to a variadic argument. Clodin
@@ -781,7 +869,7 @@
   only when no procedure matches."
   [state environment procedure-symbol argument-forms]
   (let [qualified (names/resolve-name (:namespace state) procedure-symbol
-                                      #(get @procedure-registry %))]
+                                      #(seq (procedure-overloads %)))]
     (cond
       qualified
       (compile-procedure-call state environment qualified argument-forms)
@@ -1959,12 +2047,89 @@
           (let [referring-namespace (get environment ::namespace)
                 qualified (names/resolve-name
                            referring-namespace operator
-                           #(get @procedure-registry %))
+                           #(seq (procedure-overloads %)))
                 external (get @external-registry (str operator))]
             (if qualified
-              (:return-type (get @procedure-registry qualified))
+              (:return-type (resolve-overload-for-forms
+                             environment qualified (rest form)))
               (:return-type external))))))
     :else nil))
+
+(defn- literal-default-type
+  "The type an untyped literal falls back to when no position expects a type."
+  [form]
+  (cond
+    (integer? form) :i64
+    (float? form) :f64
+    (string? form) :ptr
+    (boolean? form) :boolean))
+
+(defn- overload-score
+  "A score for entry against the argument forms, or nil when they cannot
+  match. Non literal arguments have to have exactly the parameter type. A
+  literal is allowed to adopt a parameter type it fits, and the default type
+  of the literal breaks ties between several fitting overloads."
+  [environment entry argument-forms]
+  (when (= (count argument-forms) (count (:param-types entry)))
+    (reduce (fn [score [argument-form param-type]]
+              (cond
+                (adaptable-literal? argument-form)
+                (when (literal-fits? argument-form param-type)
+                  (+ score (if (= (literal-default-type argument-form)
+                                  param-type)
+                               1
+                               0)))
+
+                :else
+                (when (= (form-type environment argument-form) param-type)
+                  (+ score 2))))
+            0
+            (map vector argument-forms (:param-types entry)))))
+
+(defn- resolve-overload-for-forms
+  "Selects the overload of qualified-name that matches argument-forms.
+  A name with one overload returns it without checking, so arity and type
+  errors still come from the normal call check and keep their messages.
+  Several overloads are first narrowed by arity, then scored by the
+  argument types; the default type of a literal breaks ties."
+  [environment qualified-name argument-forms]
+  (let [overloads (procedure-overloads qualified-name)]
+    (when (empty? overloads)
+      (throw (ex-info (str "Unknown clodin procedure: " qualified-name)
+                      {:procedure qualified-name})))
+    (if (= 1 (count overloads))
+      (first overloads)
+      (let [argument-count (count argument-forms)
+            by-arity (filter #(= argument-count (count (:param-types %)))
+                             overloads)]
+        (when (empty? by-arity)
+          (throw (ex-info (str "Procedure " qualified-name
+                               " has no overload that takes "
+                               argument-count " arguments")
+                          {:procedure qualified-name
+                           :argument-count argument-count
+                           :candidates (mapv :param-types overloads)})))
+        (let [scored (keep (fn [entry]
+                             (when-let [score (overload-score environment
+                                                               entry
+                                                               argument-forms)]
+                               [score entry]))
+                           by-arity)]
+          (when (empty? scored)
+            (throw (ex-info (str "No overload of " qualified-name
+                                 " matches the argument types")
+                            {:procedure qualified-name
+                             :argument-forms (vec argument-forms)
+                             :candidates (mapv :param-types by-arity)})))
+          (let [best-score (reduce max (map first scored))
+                winners (map second (filter #(= best-score (first %)) scored))]
+            (if (= 1 (count winners))
+              (first winners)
+              (throw (ex-info (str "Ambiguous call to " qualified-name
+                                   "; more than one overload matches")
+                              {:procedure qualified-name
+                               :argument-forms (vec argument-forms)
+                               :candidates (mapv :param-types winners)})))))))))
 
 (deftest test-form-type
   (let [environment {'integer {:type :i64}
@@ -2613,7 +2778,7 @@
           _ (swap! procedure-registry merge entries)
           pending (into {}
                         (map (fn [[name entry]]
-                               (let [body-symbol (next-body-symbol name)
+                               (let [body-symbol (next-body-symbol (procedure-symbol entry))
                                      {:keys [bitcode callees globals]}
                                      (binding [*call-target* :stub]
                                        (build-procedure! (:namespace entry)
@@ -2680,10 +2845,17 @@
 (defn define-proc!
   "Defines or redefines a procedure from already parsed parts. The defproc
   macro calls this at macro expansion time; tests call it directly.
-  In monolithic mode the body is emitted under the public name and the
+
+  Procedures are overloaded by parameter types and arity. A definition with
+  the same parameter types replaces that overload, even when its return type
+  changes; a definition with another parameter list adds an overload. The
+  first overload keeps its plain native symbol, later ones get a symbol
+  suffix derived from the parameter types.
+
+  In monolithic mode the body is emitted under the public symbol and the
   whole module is rebuilt lazily on the next call. In reloadable mode the
   stub is installed on first definition and a redefinition installs one new
-  body. A signature change re-emits every body because inferred return
+  body. A return type change re-emits every body because inferred return
   types must settle across the whole call graph."
   [namespace name param-names param-types body-forms explicit-return-type static?]
   (names/valid-short-name! "Procedure" name)
@@ -2730,15 +2902,20 @@
                     :kind (if static? :static :reloadable)}]
     (locking compile-lock
       (let [qualified (names/qualified-name namespace name)
-            existing (get @procedure-registry qualified)
-            signature (procedure-signature definition)
-            signature-changed? (and existing
-                                    (not= signature (procedure-signature existing)))]
+            [registry-key symbol-suffix existing]
+            (procedure-overload-identity qualified (:param-types definition))
+            definition (assoc definition
+                              :qualified-name qualified
+                              :registry-key registry-key
+                              :symbol-suffix symbol-suffix)
+            return-type-changed? (and existing
+                                      (not= return-type (:return-type existing)))]
         (cond
           (= @build-mode :monolithic)
-          (if signature-changed?
+          (if return-type-changed?
             (let [snapshot @procedure-registry]
-              (swap! procedure-registry assoc qualified (merge existing definition))
+              (swap! procedure-registry assoc registry-key
+                     (merge existing definition))
               (try
                 (reemit-all-bodies!)
                 (catch Throwable error
@@ -2751,7 +2928,7 @@
                                       (:param-names definition)
                                       (:param-types definition) return-type body-forms
                                       (void-declared? definition)))]
-              (swap! procedure-registry assoc qualified
+              (swap! procedure-registry assoc registry-key
                      (assoc (merge existing definition)
                             :body-symbol emitted-name
                             :bitcode bitcode
@@ -2774,10 +2951,10 @@
                                    :stubs {}
                                    :sig-counter 0
                                    :generation 1)]
-            (swap! procedure-registry assoc qualified provisional)
+            (swap! procedure-registry assoc registry-key provisional)
             (try
-              (let [entry (ensure-stub-for-entry! qualified provisional)]
-                (swap! procedure-registry assoc qualified entry)
+              (let [entry (ensure-stub-for-entry! registry-key provisional)]
+                (swap! procedure-registry assoc registry-key entry)
                 (let [body-symbol (next-body-symbol (procedure-symbol entry))
                       {:keys [bitcode callees globals]}
                       (binding [*call-target* :stub]
@@ -2786,7 +2963,7 @@
                                           (:return-type entry) body-forms
                                           (void-declared? entry)))]
                   (install-body! (:stub-symbol entry) body-symbol bitcode)
-                  (swap! procedure-registry assoc qualified
+                  (swap! procedure-registry assoc registry-key
                          (assoc entry
                                 :body-symbol body-symbol
                                 :bitcode bitcode
@@ -2794,14 +2971,14 @@
                                 :globals globals
                                 :generation 1))))
               (catch Throwable error
-                (swap! procedure-registry dissoc qualified)
-                (swap! procedure-handles dissoc qualified)
+                (swap! procedure-registry dissoc registry-key)
+                (swap! procedure-handles dissoc registry-key)
                 (throw error))))
 
-          signature-changed?
+          return-type-changed?
           (let [snapshot @procedure-registry
                 handles-snapshot @procedure-handles]
-            (swap! procedure-registry assoc qualified
+            (swap! procedure-registry assoc registry-key
                    (assoc (merge existing definition)
                           :generation (inc (:generation existing 0))))
             (try
@@ -2825,7 +3002,7 @@
                                     (:param-types definition) return-type body-forms
                                     (void-declared? definition)))]
             (install-body! stub-symbol body-symbol bitcode)
-            (swap! procedure-registry assoc qualified
+            (swap! procedure-registry assoc registry-key
                    (assoc (merge existing definition)
                           :body-symbol body-symbol
                           :bitcode bitcode
@@ -2981,28 +3158,109 @@
       (reset! module-dirty false))
     nil))
 
+(defn- procedure-reference-entries
+  "The [registry-key entry] pairs a REPL reference names. A base qualified
+  name gives every overload; an exact registry key gives that overload; a
+  short name matches every procedure entry with that short name."
+  [reference]
+  (or (seq (procedure-entries-for-name reference))
+      (when-let [entry (get @procedure-registry reference)]
+        [[reference entry]])
+      (when-not (string/includes? reference "/")
+        (seq (filter (fn [[_entry-key entry]]
+                       (= reference (:name entry)))
+                     @procedure-registry)))))
+
+(defn- clojure-argument-type
+  "The clodin type a Clojure value most naturally maps to for runtime
+  overload selection."
+  [value]
+  (cond
+    (instance? Boolean value) :boolean
+    (instance? Long value) :i64
+    (instance? Integer value) :i32
+    (instance? Double value) :f64
+    (instance? Float value) :f32
+    (instance? MemorySegment value) :ptr
+    (nil? value) :ptr
+    (integer? value) :i64
+    (float? value) :f64
+    :else nil))
+
+(defn- clojure-argument-score
+  "A score for value against param-type, or nil when it cannot be coerced.
+  An exact type match wins over a widening integer or float match."
+  [value param-type]
+  (let [value-type (clojure-argument-type value)]
+    (cond
+      (= value-type param-type) 2
+      (and (#{:i64 :i32} value-type)
+           (#{:i64 :i32} param-type)) 1
+      (and (#{:f64 :f32} value-type)
+           (#{:f64 :f32} param-type)) 1
+      :else nil)))
+
+(defn- resolve-clojure-overload
+  "Selects one overload from entries by Clojure argument types. The caller
+  has already established that there is more than one entry."
+  [reference entries arguments]
+  (let [by-arity (filter (fn [[_entry-key entry]]
+                           (= (count arguments) (count (:param-types entry))))
+                         entries)]
+    (when (empty? by-arity)
+      (throw (ex-info (str "Procedure " reference " has no overload that takes "
+                           (count arguments) " arguments")
+                      {:procedure reference
+                       :argument-count (count arguments)})))
+    (let [scored (keep (fn [[entry-key entry]]
+                         (let [scores (map clojure-argument-score
+                                          arguments
+                                          (:param-types entry))]
+                           (when (every? some? scores)
+                             [(reduce + scores) entry-key entry])))
+                       by-arity)]
+      (when (empty? scored)
+        (throw (ex-info (str "No overload of " reference
+                             " accepts the Clojure arguments")
+                        {:procedure reference
+                         :arguments (vec arguments)})))
+      (let [best-score (reduce max (map first scored))
+            winners (filter #(= best-score (first %)) scored)]
+        (if (= 1 (count winners))
+          (let [[_score entry-key entry] (first winners)]
+            [entry-key entry])
+          (throw (ex-info (str "Ambiguous procedure name " reference
+                               "; more than one overload accepts the arguments")
+                          {:procedure reference
+                           :candidates (mapv second winners)})))))))
+
 (defn procedure-entry
-  "The registry entry for a procedure reference, as [qualified-name entry], or
+  "The registry entry for a procedure reference, as [registry-key entry], or
   nil when there is none.
 
-  A qualified name is used as written. A short name is accepted when exactly
-  one registered procedure has it, which is what a REPL user types at
-  invoke-procedure or and at the inspection helpers; the language itself
-  always resolves a name through the defining namespace and clodin.core."
-  [procedure-name]
-  (let [reference (str procedure-name)]
-    (or (when-let [entry (get @procedure-registry reference)]
-          [reference entry])
-        (let [matches (filter (fn [[_name entry]] (= reference (:name entry)))
-                              @procedure-registry)]
-          (cond
-            (= 1 (count matches)) (first matches)
-            (empty? matches) nil
-            :else
-            (throw (ex-info (str "Ambiguous procedure name " reference
-                                 "; it names " (string/join ", " (map first matches)))
-                            {:procedure reference
-                             :candidates (mapv first matches)})))))))
+  A qualified name gives all of its overloads; a short name is accepted when
+  it names one or more registered procedures. With arguments, the overload is
+  selected by arity and runtime Clojure types. Without arguments, a name with
+  several overloads is ambiguous."
+  ([procedure-name]
+   (let [reference (str procedure-name)
+         entries (procedure-reference-entries reference)]
+     (cond
+       (empty? entries) nil
+       (= 1 (count entries)) (first entries)
+       :else
+       (throw (ex-info (str "Ambiguous procedure name " reference
+                            "; it names "
+                            (string/join ", " (map first entries)))
+                       {:procedure reference
+                        :candidates (mapv first entries)})))))
+  ([procedure-name arguments]
+   (let [reference (str procedure-name)
+         entries (procedure-reference-entries reference)]
+     (cond
+       (empty? entries) nil
+       (= 1 (count entries)) (first entries)
+       :else (resolve-clojure-overload reference entries arguments)))))
 
 (defn invoke-procedure
   "Calls a native procedure through its panama downcall handle, coercing
@@ -3010,7 +3268,7 @@
   registered since the last compile, the module is compiled and loaded
   first."
   [procedure-name arguments]
-  (let [[name procedure] (or (procedure-entry procedure-name)
+  (let [[name procedure] (or (procedure-entry procedure-name arguments)
                              (throw (ex-info (str "Unknown clodin procedure: "
                                                   procedure-name)
                                              {:procedure procedure-name})))]
@@ -3112,9 +3370,10 @@
             *symbol-style* :plain]
     (into {}
           (map (fn [[name entry]]
-                 (let [{:keys [bitcode callees globals]}
+                 (let [emitted-name (procedure-symbol entry)
+                       {:keys [bitcode callees globals]}
                        (build-procedure! (:namespace entry) (:name entry)
-                                         (:name entry)
+                                         emitted-name
                                          (:param-names entry) (:param-types entry)
                                          (:return-type entry) (:ast entry)
                                          (void-declared? entry))]
@@ -3122,7 +3381,7 @@
                                 :bitcode bitcode
                                 :callees callees
                                 :globals globals
-                                :body-symbol (:name entry))])))
+                                :body-symbol emitted-name)])))
           procedures)))
 
 (defn with-linked-module
@@ -3325,7 +3584,8 @@
   "Parses a defproc form, defines the procedure through define-proc! and
   returns the clojure defn form that calls it. namespace is the namespace
   the procedure is defined in, used by build-executable! to select
-  procedures."
+  procedures. The wrapper has one arity for every registered overload arity
+  and dispatches by runtime argument types through invoke-procedure."
   [namespace name params body]
   (when-not (symbol? name)
     (throw (ex-info "Procedure name must be a symbol" {:name name})))
@@ -3347,9 +3607,18 @@
     (define-proc! namespace (str name) param-names param-types body-forms
       explicit-return-type
       (boolean (:static (meta name))))
-    `(defn ~name [~@param-names]
-       (invoke-procedure ~(names/qualified-name namespace (str name))
-                         [~@param-names]))))
+    (let [qualified (names/qualified-name namespace (str name))
+          arities (->> (procedure-overloads qualified)
+                       (map (comp count :param-types))
+                       distinct
+                       sort)]
+      `(defn ~name
+         ~@(for [arity arities
+                 :let [arguments (mapv (fn [index]
+                                        (gensym (str "argument" index)))
+                                      (range arity))]]
+             `([~@arguments]
+               (invoke-procedure ~qualified [~@arguments])))))))
 
 (defmacro defvar
   "Defines a top level mutable variable that native code and Clojure share.
@@ -3401,8 +3670,13 @@
 
   The procedure is registered as namespace/name, where the namespace is the
   namespace the form is evaluated in, and its native symbol is
-  namespace.name. Calls from the same namespace and from clodin.core may use
-  the short name; a call from anywhere else must be written qualified.
+  namespace.name. Procedures may be overloaded by parameter types and arity.
+  A definition with the same parameter types replaces that overload; another
+  parameter list adds an overload. The first overload keeps the plain native
+  symbol, later ones append a suffix derived from their parameter types.
+  Calls from the same namespace and from clodin.core may use the short name;
+  a call from anywhere else must be written qualified, for example
+  (other.ns/name value).
 
   At macroexpansion time the body is type checked (untyped constant
   integers are 64 bit integers) and rendered as llvm ir through the LLVM C
@@ -3411,11 +3685,12 @@
   :reloadable mode the stub is installed and the body is loaded eagerly,
   so a redefinition takes effect in native callers on their next call.
 
-  The generated Clojure wrapper calls the procedure through
-  invoke-procedure. Use (println ...) and (print ...) inside the body to write
-  to *out*: the print runtime calls back into the JVM on the calling thread,
-  so with-out-str and CIDER work. extern printf stays raw libc output and
-  goes to the process stdout.
+  The generated Clojure wrapper has one arity for every registered overload
+  arity and calls the procedure through invoke-procedure, which selects the
+  overload by runtime argument types. Use (println ...) and (print ...)
+  inside the body to write to *out*: the print runtime calls back into the
+  JVM on the calling thread, so with-out-str and CIDER work. extern printf
+  stays raw libc output and goes to the process stdout.
 
   An explicit return type can be given by putting a type keyword before
   the body forms; without it the return type is inferred from the last
@@ -3904,6 +4179,22 @@
       (is (= :i64 (:return-type (get @procedure-registry
                                      "examples.naming/qualified-caller")))))
 
+    (testing "overloads are visible by qualified name from another namespace"
+      (define-proc! "examples.naming" "overloaded" ['value] [:i64]
+        '[(+ value 1)] nil false)
+      (define-proc! "examples.naming" "overloaded" ['value] [:f64]
+        '[(+ value 0.5)] nil false)
+      (define-proc! "examples.other" "overloaded-caller-i64" ['value] [:i64]
+        '[(examples.naming/overloaded value)] nil false)
+      (define-proc! "examples.other" "overloaded-caller-f64" ['value] [:f64]
+        '[(examples.naming/overloaded value)] nil false)
+      (is (= :i64 (:return-type (get @procedure-registry
+                                     "examples.other/overloaded-caller-i64"))))
+      (is (= :f64 (:return-type (get @procedure-registry
+                                     "examples.other/overloaded-caller-f64"))))
+      (is (= 6 (invoke-procedure "examples.other/overloaded-caller-i64" [5])))
+      (is (= 2.0 (invoke-procedure "examples.other/overloaded-caller-f64" [1.5]))))
+
     (testing "an unqualified name is not visible from another namespace"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo
                             #"Unknown clodin procedure: helper"
@@ -3955,11 +4246,15 @@
     (finally
       (doseq [name ["examples.naming/helper" "examples.naming/own-caller"
                     "examples.naming/qualified-caller"
+                    "examples.naming/overloaded"
+                    "examples.naming/overloaded#f64"
                     "examples.naming/shadowed-helper"
                     "examples.naming/shadow-caller"
                     "examples.naming/reads-own-global"
                     "examples.naming/reads-qualified-global"
                     "examples.other/helper" "examples.other/core-caller"
+                    "examples.other/overloaded-caller-i64"
+                    "examples.other/overloaded-caller-f64"
                     "clodin.core/core-helper" "clodin.core/shadowed-helper"]]
         (swap! procedure-registry dissoc name)
         (swap! procedure-handles dissoc name))

@@ -232,6 +232,35 @@
 (defproc core-min-i32 [a :i32 b :i32]
   (min-i32 a b))
 
+;; Procedures overload by parameter types and by arity. The definitions
+;; deliberately interleave types and arities to exercise the registry keys.
+(defproc overloaded-add [value :i64]
+  (+ value 1))
+
+(defproc overloaded-add [value :f64]
+  (+ value 0.5))
+
+(defproc overloaded-add [a :i64 b :i64]
+  (+ a b))
+
+(defproc overloaded-add [a :f64 b :f64 c :f64]
+  (+ (+ a b) c))
+
+(defproc overloaded-add-i64 [value :i64]
+  (overloaded-add value))
+
+(defproc overloaded-add-f64 [value :f64]
+  (overloaded-add value))
+
+(defproc overloaded-add-two [a :i64 b :i64]
+  (overloaded-add a b))
+
+(defproc overloaded-add-three [a :f64 b :f64 c :f64]
+  (overloaded-add a b c))
+
+(defproc overloaded-add-literals []
+  (overloaded-add 2 3))
+
 (defproc fill-buffer-f64 [pointer :ptr value :f64 count :i64]
   (let [index :i64 0]
     (while (< index count)
@@ -312,6 +341,55 @@
     (is (= 2.0 (core-min-f64 5.0 2.0)))
     (is (= 3 (core-min-i64 7 3)))
     (is (= 2 (core-min-i32 5 2)))))
+
+(deftest test-procedure-overloading
+  (testing "parameter types select the overload"
+    (is (= 6 (overloaded-add-i64 5)))
+    (is (= 2.0 (overloaded-add-f64 1.5))))
+
+  (testing "arity selects the overload"
+    (is (= 5 (overloaded-add-two 2 3)))
+    (is (= 6.0 (overloaded-add-three 1.0 2.0 3.0))))
+
+  (testing "the Clojure wrapper dispatches by runtime argument types"
+    (is (= 6 (overloaded-add 5)))
+    (is (= 2.0 (overloaded-add 1.5)))
+    (is (= 5 (overloaded-add 2 3))))
+
+  (testing "literal arguments select by the same rules as native calls"
+    (is (= 5 (overloaded-add-literals))))
+
+  (testing "each overload has its own native symbol"
+    (let [entries (->> @compiler/procedure-registry
+                       (filter (fn [[_name entry]]
+                                 (= "clodin.compiler-test"
+                                    (:namespace entry))))
+                       (filter (fn [[_name entry]]
+                                 (= "overloaded-add" (:name entry))))
+                       vals)]
+      (is (= 4 (count entries)))
+      (is (= 4 (count (distinct (map :body-symbol entries))))))))
+
+(deftest test-procedure-overloading-in-reloadable-mode
+  (try
+    (compiler/set-build-mode! :reloadable)
+    (compiler/define-proc! "clodin.compiler" "reload-overload" ['value] [:i64]
+      '[(+ value 1)] nil false)
+    (compiler/define-proc! "clodin.compiler" "reload-overload" ['value] [:f64]
+      '[(+ value 0.5)] nil false)
+    (compiler/define-proc! "clodin.compiler" "reload-overload-caller" ['value] [:i64]
+      '[(reload-overload value)] nil false)
+    (is (= 6 (compiler/invoke-procedure
+                "clodin.compiler/reload-overload-caller" [5])))
+    (is (= 2.0 (compiler/invoke-procedure
+                    "clodin.compiler/reload-overload" [1.5])))
+    (compiler/define-proc! "clodin.compiler" "reload-overload" ['value] [:i64]
+      '[(+ value 100)] nil false)
+    (is (= 105 (compiler/invoke-procedure
+                  "clodin.compiler/reload-overload-caller" [5])))
+    (finally
+      (compiler/set-build-mode! :monolithic))))
+
 
 (deftest test-substract-one
   (is (= 9 (substract-one 10))))
