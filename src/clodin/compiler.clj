@@ -34,8 +34,10 @@
   External C functions are declared with extern, for example
   (extern printf [:ptr] :i32 :varargs). The JIT resolves the symbol from the
   host process, so libc functions are available without linking anything.
-  Clojure string literals compile to constant C strings and are passed as
-  :ptr.
+  An LLVM intrinsic is declared the same way, with the overloaded name LLVM
+  uses: (extern llvm.minnum.f64 [:f64 :f64] :f64). LLVM lowers calls to it
+  instead of resolving a host symbol. Clojure string literals compile to
+  constant C strings and are passed as :ptr.
 
   Standalone executables are built with
   (build-executable! 'my.namespace {:output \"my-program\"}), which links the
@@ -68,8 +70,11 @@
 
   Math helpers: (sqrt x), (abs x), (min a b ...) and (max a b ...). sqrt
   and abs take floats; abs also accepts integers. min and max accept floats
-  or integers, all operands sharing one type. They lower to the llvm.sqrt,
-  llvm.fabs, llvm.minnum/llvm.maxnum and llvm.smin/llvm.smax intrinsics.
+  or integers, all operands sharing one type. The forms only unify their
+  operands and dispatch to procedures in clodin.core, such as sqrt-f64 and
+  min-i64. Those procedures are written in clodin and call the llvm.sqrt,
+  llvm.fabs, llvm.minnum/llvm.maxnum and llvm.smin/llvm.smax intrinsics
+  through ordinary extern declarations.
 
   (to-float x) converts an integer to a 64 bit float and (to-f32 x)
   converts an integer or a 64 bit float to a 32 bit float. (to-i32 x)
@@ -232,7 +237,12 @@
   function variadic, so calls may pass extra arguments after the fixed ones.
   A return type of :void (or nil) declares a function that returns nothing.
   The symbol is resolved by the JIT from the host process, so libc functions
-  such as printf and strlen are available without linking anything."
+  such as printf and strlen are available without linking anything.
+
+  An LLVM intrinsic is declared the same way, using the overloaded name
+  LLVM knows, for example (extern llvm.minnum.f64 [:f64 :f64] :f64). LLVM
+  recognizes the name and lowers the call to an instruction, so no host
+  symbol is needed. clodin.core declares the math intrinsics this way."
   [name param-types return-type & options]
   (doseq [option options]
     (when-not (= option :varargs)
@@ -788,47 +798,48 @@
                       {:procedure procedure-symbol
                        :namespace (:namespace state)})))))
 
+(def ^:private core-math-procedures
+  "The clodin.core procedure that implements each math compiler form for a
+  concrete argument type. The form unifies the operands and dispatches; the
+  procedure itself is clodin code that calls the LLVM intrinsic."
+  {:sqrt {:f64 "sqrt-f64" :f32 "sqrt-f32"}
+   :abs {:f64 "abs-f64" :f32 "abs-f32" :i64 "abs-i64" :i32 "abs-i32"}
+   :min {:f64 "min-f64" :f32 "min-f32" :i64 "min-i64" :i32 "min-i32"}
+   :max {:f64 "max-f64" :f32 "max-f32" :i64 "max-i64" :i32 "max-i32"}})
+
 (defn- compile-sqrt
-  "Compiles (sqrt x), the square root of a floating point value, lowered to
-  the llvm.sqrt intrinsic."
+  "Compiles (sqrt x) by calling clodin.core/sqrt-f64 or sqrt-f32."
   [state environment expression]
   (when-not (= 2 (count expression))
     (throw (ex-info "sqrt expects exactly one operand" {:expression expression})))
-  (let [[state value type] (compile-expression state environment (second expression))]
-    (when-not (float-type? type)
+  (let [[state value type] (compile-expression state environment (second expression))
+        helper (get-in core-math-procedures [:sqrt type])]
+    (when-not helper
       (throw (ex-info (str "sqrt expects a float operand, got " type) {:type type})))
-    (let [result (llvm/build-intrinsic-fcall state "llvm.sqrt" type [value])]
-      [state result type])))
+    (emit-procedure-call state
+                         (names/qualified-name names/core-namespace helper)
+                         [value] [type])))
 
 (defn- compile-abs
-  "Compiles (abs x), the absolute value. Floats lower to the llvm.fabs
-  intrinsic; integers are expanded with a sign test and select."
+  "Compiles (abs x) by calling the clodin.core procedure for the argument
+  type. The float procedures call llvm.fabs; the integer ones are written
+  with an if."
   [state environment expression]
   (when-not (= 2 (count expression))
     (throw (ex-info "abs expects exactly one operand" {:expression expression})))
-  (let [[state value type] (compile-expression state environment (second expression))]
-    (cond
-      (float-type? type)
-      (let [result (llvm/build-intrinsic-fcall state "llvm.fabs" type [value])]
-        [state result type])
-
-      (#{:i64 :i32} type)
-      (let [builder (:builder state)
-            arena (:arena state)
-            zero (llvm/const-int-of-type (:context state) type 0)
-            negated (llvm/build-int-sub builder zero value nil arena)
-            negative? (llvm/build-icmp builder '< value zero arena)
-            result (llvm/build-select builder negative? negated value arena)]
-        [state result type])
-
-      :else
+  (let [[state value type] (compile-expression state environment (second expression))
+        helper (get-in core-math-procedures [:abs type])]
+    (if helper
+      (emit-procedure-call state
+                           (names/qualified-name names/core-namespace helper)
+                           [value] [type])
       (throw (ex-info (str "abs expects a number, got " type) {:type type})))))
 
 (defn- compile-min-or-max
   "Compiles (min a b ...) and (max a b ...), folding the operands left to
-  right. Floats lower to llvm.minnum/llvm.maxnum; integers to
-  llvm.smin/llvm.smax. Every operand must end up with one type, and a numeric
-  literal follows the type the other operands settle on."
+  right. Every operand must end up with one type, and a numeric literal
+  follows the type the other operands settle on. Each pair is a call to the
+  matching clodin.core procedure, which calls the LLVM intrinsic."
   [state environment operator operand-forms expected-type]
   (when (< (count operand-forms) 2)
     (throw (ex-info (str operator " needs at least 2 operands") {:operator operator})))
@@ -840,14 +851,21 @@
                            " for operator " operator)
                       {:operator operator :types types})))
     (let [argument-type (first distinct-types)
-          prefix (if (float-type? argument-type)
-                   (if (= operator 'min) "llvm.minnum" "llvm.maxnum")
-                   (if (= operator 'min) "llvm.smin" "llvm.smax"))
-          result (reduce (fn [accumulate value]
-                           (llvm/build-intrinsic-fcall state prefix argument-type
-                                                       [accumulate value]))
-                         (first values) (rest values))]
-      [state result argument-type])))
+          helper (get-in core-math-procedures [(keyword operator) argument-type])]
+      (when-not helper
+        (throw (ex-info (str operator " expects a number, got " argument-type)
+                        {:operator operator :type argument-type})))
+      (let [[state result]
+            (reduce (fn [[state accumulate] value]
+                      (let [[state result _type]
+                            (emit-procedure-call
+                             state
+                             (names/qualified-name names/core-namespace helper)
+                             [accumulate value]
+                             [argument-type argument-type])]
+                        [state result]))
+                    [state (first values)] (rest values))]
+        [state result argument-type]))))
 
 (defn- compile-to-float
   "Compiles (to-float x), a cast of an integer or a 32 bit float value to a
@@ -1176,17 +1194,18 @@
 
 (def ^:private runtime-namespace
   "The namespace that holds the native print helpers the compiler lowers print
-  and println to. It is written in clodin itself, so it is loaded lazily on
-  the first procedure definition rather than required at the top of this
-  namespace, which would be a cycle."
+  and println to. It is written in clodin itself, so it is loaded lazily
+  when an expression that prints is compiled, not required at the top of
+  this namespace, which would be a cycle."
   "clodin.runtime")
 
 (defonce runtime-loaded
   (atom false))
 
 (defn- require-runtime!
-  "Loads clodin.runtime once. The flag is set before the require so the
-  runtime's own defproc forms, which run while it loads, do not recurse."
+  "Loads clodin.runtime once, when the first expression that prints is
+  compiled. The flag is set before the require so the runtime's own defproc
+  forms, which run while it loads, do not recurse."
   []
   (when-not @runtime-loaded
     (reset! runtime-loaded true)
@@ -1425,6 +1444,11 @@
   JVM upcall, or to file descriptor 1 in an offline build. A print does not
   produce a value."
   [state environment expression println?]
+  ;; print and println lower to the runtime's procedures, so load the runtime
+  ;; before compiling an expression that prints. Loading it here rather than
+  ;; in define-proc! lets clodin.core finish defining the procedures the
+  ;; runtime calls before the runtime's own bodies are compiled.
+  (require-runtime!)
   (let [state (reduce (fn [state operand]
                         (compile-print-operand state environment operand))
                       state
@@ -2667,10 +2691,6 @@
   ;; not, so it has to be loaded before a body that may call one is compiled.
   (when-not (= namespace names/core-namespace)
     (require-core!))
-  ;; print and println lower to the runtime's procedures, so they have to be
-  ;; registered before any body that prints is compiled.
-  (when-not (= namespace runtime-namespace)
-    (require-runtime!))
   (when (contains? @external-registry name)
     (warn! (str "procedure " (names/qualified-name namespace name)
                 " has the same name as the external function " name
@@ -3429,7 +3449,9 @@
 ;;;
 ;;; extern registers a C function signature. The JIT resolves the symbol from
 ;;; the host process, so libc is available without linking anything. String
-;;; literals compile to private constant globals and are passed as :ptr.
+;;; literals compile to private constant globals and are passed as :ptr. An
+;;; LLVM intrinsic is registered the same way, using its overloaded llvm.
+;;; name; LLVM lowers calls to it instead of resolving a host symbol.
 
 (extern printf [:ptr] :i32 :varargs)
 (extern sprintf [:ptr :ptr] :i32 :varargs)

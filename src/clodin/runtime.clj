@@ -21,15 +21,8 @@
 (extern write [:i32 :ptr :i64] :i64)
 
 (defvar clodin-write :ptr nil)
-
-;; clodin.runtime is loaded while clodin.core is still being defined, so it
-;; cannot call clodin.core/is-null. This is the same comparison against
-;; address zero.
-(defproc null-pointer? [value :ptr] :boolean
-  (= value (to-pointer 0)))
-
 (defproc write-to-out [data :ptr length :i64] :void
-  (if (null-pointer? clodin-write)
+  (if (is-null clodin-write)
     ;; 1 is the file descriptor for stdout, and the literal adapts to the
     ;; :i32 parameter that write declares.
     (write 1 data length)
@@ -47,17 +40,17 @@
 (defproc print-i64 [value :i64] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%ld" value)]
-    (print-bytes scratch (min (to-i64 length) 32))))
+    (print-bytes scratch (min-i64 (to-i64 length) 32))))
 
 (defproc print-i32 [value :i32] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%d" value)]
-    (print-bytes scratch (min (to-i64 length) 32))))
+    (print-bytes scratch (min-i64 (to-i64 length) 32))))
 
 (defproc print-f64 [value :f64] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%g" value)]
-    (print-bytes scratch (min (to-i64 length) 32))))
+    (print-bytes scratch (min-i64 (to-i64 length) 32))))
 
 (defproc print-f32 [value :f32] :void
   (print-f64 (to-float value)))
@@ -71,5 +64,5 @@
     (print-bytes "false" 5)))
 
 (defproc print-cstr [value :ptr] :void
-  (when (= (null-pointer? value) false)
+  (when (= false (is-null value))
     (print-bytes value (strlen value))))

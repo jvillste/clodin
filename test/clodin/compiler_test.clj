@@ -19,7 +19,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as string]
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
-            [clodin.compiler :as compiler :refer [defproc]]
+            [clodin.compiler :as compiler :refer [defproc extern]]
             [clodin.globals :as globals]
             [clodin.print :as print])
   (:import (java.lang.foreign Arena FunctionDescriptor Linker Linker$Option
@@ -206,6 +206,32 @@
 (defproc max-int [a :i64 b :i64]
   (max a b))
 
+;; An intrinsic is declared and called like any other external function.
+;; LLVM recognizes the llvm.-prefixed name and lowers the call.
+(extern llvm.minnum.f64 [:f64 :f64] :f64)
+(extern llvm.maxnum.f64 [:f64 :f64] :f64)
+(extern llvm.minnum.f32 [:f32 :f32] :f32)
+
+(defproc intrinsic-min-f64 [a :f64 b :f64]
+  (llvm.minnum.f64 a b))
+
+(defproc intrinsic-max-f64 [a :f64 b :f64]
+  (llvm.maxnum.f64 a b))
+
+(defproc intrinsic-min-f32 [a :f32 b :f32]
+  (llvm.minnum.f32 a b))
+
+;; The math forms dispatch to these core procedures, so calling one
+;; directly checks that the implementation really lives in clodin.core.
+(defproc core-min-f64 [a :f64 b :f64]
+  (min-f64 a b))
+
+(defproc core-min-i64 [a :i64 b :i64]
+  (min-i64 a b))
+
+(defproc core-min-i32 [a :i32 b :i32]
+  (min-i32 a b))
+
 (defproc fill-buffer-f64 [pointer :ptr value :f64 count :i64]
   (let [index :i64 0]
     (while (< index count)
@@ -275,7 +301,17 @@
     (is (= 2.0 (min-two 5.0 2.0)))
     (is (= 9.0 (max-three 1.0 9.0 3.0)))
     (is (= 3 (min-int 7 3)))
-    (is (= 8 (max-int 8 2)))))
+    (is (= 8 (max-int 8 2))))
+
+  (testing "an intrinsic is an ordinary extern declaration"
+    (is (= 2.0 (intrinsic-min-f64 5.0 2.0)))
+    (is (= 5.0 (intrinsic-max-f64 2.0 5.0)))
+    (is (= 2.0 (intrinsic-min-f32 5.0 2.0))))
+
+  (testing "the math forms dispatch to clodin.core procedures"
+    (is (= 2.0 (core-min-f64 5.0 2.0)))
+    (is (= 3 (core-min-i64 7 3)))
+    (is (= 2 (core-min-i32 5 2)))))
 
 (deftest test-substract-one
   (is (= 9 (substract-one 10))))

@@ -64,6 +64,10 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 
 - [ ] Implement "label" and "goto" and let all other control flow
       statements be macros over them.
+- [ ] Replace the sqrt, abs, min and max compiler forms with overloaded
+      procedures in clodin.core. The forms now only unify operands and
+      dispatch to core procedures, so procedure overloading is what is
+      missing to remove them.
 
 ## Correctness gaps
 

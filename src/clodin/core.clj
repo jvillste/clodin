@@ -4,13 +4,85 @@
   They are written in clodin itself and loaded lazily by clodin.compiler on
   the first procedure definition, because they need the defproc macro from
   that namespace. A procedure here is ordinary clodin code, so it is compiled,
-  reloaded and linked like any other."
+  reloaded and linked like any other.
+
+  The file is written bottom up: the first procedures use only the few forms
+  the compiler provides, and later ones build on the procedures above them.
+  The math procedures at the bottom call LLVM intrinsics through ordinary
+  extern declarations. An intrinsic is just an external function whose name
+  starts with llvm. A procedure that prints must come after the core
+  procedures the print runtime calls, because compiling the first print
+  loads clodin.runtime."
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
   (:refer-clojure :exclude [not])
-  (:require [clodin.compiler :refer [defproc]]))
+  (:require [clodin.compiler :refer [defproc extern]]))
 
 (defproc not [value :boolean]
   (= false value))
 
 (defproc is-null [value :ptr]
   (= value (to-pointer 0)))
+
+;; LLVM intrinsics are declared like any other external function. The suffix
+;; names the overload, so llvm.minnum.f64 is the f64 version of llvm.minnum.
+;; LLVM recognizes the declaration by its name and lowers the call to an
+;; instruction, so the JIT never looks the symbol up in the host process.
+(extern llvm.fabs.f64 [:f64] :f64)
+(extern llvm.fabs.f32 [:f32] :f32)
+(extern llvm.sqrt.f64 [:f64] :f64)
+(extern llvm.sqrt.f32 [:f32] :f32)
+(extern llvm.minnum.f64 [:f64 :f64] :f64)
+(extern llvm.minnum.f32 [:f32 :f32] :f32)
+(extern llvm.maxnum.f64 [:f64 :f64] :f64)
+(extern llvm.maxnum.f32 [:f32 :f32] :f32)
+(extern llvm.smin.i64 [:i64 :i64] :i64)
+(extern llvm.smin.i32 [:i32 :i32] :i32)
+(extern llvm.smax.i64 [:i64 :i64] :i64)
+(extern llvm.smax.i32 [:i32 :i32] :i32)
+
+;; Integer abs has no one-argument intrinsic, so it is written in clodin.
+(defproc abs-i64 [value :i64]
+  (if (< value 0)
+    (- 0 value)
+    value))
+
+(defproc abs-i32 [value :i32]
+  (if (< value 0)
+    (- 0 value)
+    value))
+
+(defproc abs-f64 [value :f64]
+  (llvm.fabs.f64 value))
+
+(defproc abs-f32 [value :f32]
+  (llvm.fabs.f32 value))
+
+(defproc sqrt-f64 [value :f64]
+  (llvm.sqrt.f64 value))
+
+(defproc sqrt-f32 [value :f32]
+  (llvm.sqrt.f32 value))
+
+(defproc min-i64 [a :i64 b :i64]
+  (llvm.smin.i64 a b))
+
+(defproc max-i64 [a :i64 b :i64]
+  (llvm.smax.i64 a b))
+
+(defproc min-i32 [a :i32 b :i32]
+  (llvm.smin.i32 a b))
+
+(defproc max-i32 [a :i32 b :i32]
+  (llvm.smax.i32 a b))
+
+(defproc min-f64 [a :f64 b :f64]
+  (llvm.minnum.f64 a b))
+
+(defproc max-f64 [a :f64 b :f64]
+  (llvm.maxnum.f64 a b))
+
+(defproc min-f32 [a :f32 b :f32]
+  (llvm.minnum.f32 a b))
+
+(defproc max-f32 [a :f32 b :f32]
+  (llvm.maxnum.f32 a b))
