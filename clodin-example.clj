@@ -268,6 +268,11 @@
                          (a-procedure (dynamic-array/get array
                                                          index))))))
 
+;; ------- SHAPES --------
+
+;; these procedure overloads duplicate each other since the collection
+;; type is a struct with :pointer and :length fields in both cases.
+
 (procedure set [slice [Slice [:T]]
                 index :i64
                 value :T]
