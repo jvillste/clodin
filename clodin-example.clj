@@ -253,34 +253,6 @@
   (store pointer
          (a-procedure (load pointer))))
 
-(procedure set [slice [Slice [:T]]
-                index :i64
-                value :T]
-  (assert (< index (:length slice)))
-  (store (pointer-add (:pointer slice)
-                      (* index (size-of :T)))
-         value))
-
-(procedure set [fixed-array [:T :N]
-                index :i64
-                value :T]
-  (assert (< index :N))
-  (store (pointer-add (:pointer fixed-array)
-                      (* index (size-of :T)))
-         value))
-
-(shape [SliceShape [:T]]
-       :pointer [:T :*]
-       :length :i64)
-
-(procedure set [slice-shape [SliceShape [:T]]
-                index :i64
-                value :T]
-  (assert (< index (:length slice-shape)))
-  (store (pointer-add (:pointer slice-shape)
-                      (* index (size-of :T)))
-         value))
-
 (procedure update [slice [Slice [:T]]
                    index :i64
                    a-procedure [procedure [value :T] :T]]
@@ -295,3 +267,41 @@
                          index
                          (a-procedure (dynamic-array/get array
                                                          index))))))
+
+(procedure set [slice [Slice [:T]]
+                index :i64
+                value :T]
+  (assert (< index (:length slice)))
+  (store (pointer-add (:pointer slice)
+                      (* index (size-of :T)))
+         value))
+
+(procedure set [fixed-array [:T :N]
+                index :i64
+                value :T]
+  (assert (< index (:length slice)))
+  (store (pointer-add (:pointer fixed-array)
+                      (* index (size-of :T)))
+         value))
+
+;; Shape is for structs what interfaces are for classes.
+:: It defines what fields should exist in a struct for it to have the shape.
+;; Procedures can be defined for shapes and the compiler can then
+;; generate implementations for each procedure/struct combination used
+;; in the code.
+
+;; the above set procedure overloads for slices and fixed-arrays can
+;; be replaced with a single definition that uses SliceShape. It works
+;; also for DynamicArray.
+
+(shape [SliceShape [:T]]
+       :pointer [:T :*]
+       :length :i64)
+
+(procedure set [slice-shape [SliceShape [:T]]
+                index :i64
+                value :T]
+  (assert (< index (:length slice-shape)))
+  (store (pointer-add (:pointer slice-shape)
+                      (* index (size-of :T)))
+         value))
