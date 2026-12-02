@@ -349,6 +349,11 @@
   ;; TODO
   )
 
+;; When interface has multiple type paramters a type may conform to
+;; one or more of those. In this procedure, the elements in the "from"
+;; collection have to conform to only the :From parameter in
+;; Conversion inteface.
+
 (procedure convert-all [from [IndexableCollection [Conversion :From]]
                         to [IndexableCollection [Conversion :To]]]
   (assert (<= (:length from)
@@ -357,3 +362,10 @@
     (while (< index (:length from))
       (set to index
            (convert (get from index))))))
+
+(comment
+  (let [from [:i64 [1 2 3]]
+        to [:f64 :zeroed]]
+    (convert-all from to)
+    to)
+  )
