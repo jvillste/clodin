@@ -69,6 +69,33 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
       dispatch to core procedures, so procedure overloading is what is
       missing to remove them.
 
+  Overload min and max by parameter type and arity. Each fixed arity from one
+  to four chains the intrinsic calls directly; one operand returns the value
+  unchanged. Do not implement this fold as a runtime loop: the generated code
+  must stay the same as the current compiler-side fold. For more than four
+  operands, either keep the compiler-time expansion or add a separate
+  pointer-and-count fallback and accept that it is the slow path. A real
+  variadic procedure would need va_list/va_arg support and is not planned yet.
+
+## Core library compilation
+
+- [ ] Compile clodin.core as one permanent module with direct symbols rather
+      than giving its procedures reloadable stubs; only user-defined
+      procedures need stubs.
+
+- [ ] Link a private copy of the core bitcode into every procedure body module
+      before optimization. Internalize the copied core definitions so the
+      permanent core module remains the only definition of the stable public
+      core symbols, then run :O3 and dead-code elimination so calls to small
+      core procedures inline into the body. A separate core module alone still
+      leaves ordinary calls across the optimization boundary.
+
+  Settle the consequences before implementing it: an inlined or private copy
+  means a core change must re-emit the bodies that used it (a full reset is
+  acceptable while core is not hot-reloadable), and a core procedure's
+  address is not stable across body modules. The latter does not matter before
+  procedure-address support exists, but it constrains that feature.
+
 ## Correctness gaps
 
 - [ ] Give raw memory access explicit alignment rules.
