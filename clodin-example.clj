@@ -270,8 +270,13 @@
 
 ;; ------- SHAPES --------
 
-;; these procedure overloads duplicate each other since the collection
-;; type is a struct with :pointer and :length fields in both cases.
+;; These procedure overloads duplicate each other since the collection
+;; type is a struct with :pointer and :length fields in both
+;; cases.
+
+;; Fixed-arrays behave like structs at compile time, even though they
+;; are bare pointers at runtime. That is why the code that operates on
+;; them can have the same structure as code that operates on structs.
 
 (procedure set [slice [Slice [:T]]
                 index :i64
@@ -289,19 +294,19 @@
                       (* index (size-of :T)))
          value))
 
-;; Shape is for structs what interfaces are for classes.
-:: It defines what fields should exist in a struct for it to have the shape.
-;; Procedures can be defined for shapes and the compiler can then
-;; generate implementations for each procedure/struct combination used
-;; in the code.
+;; Shape is for structs what interfaces are for classes in object
+;; oriented programming. It defines what fields should exist in a
+;; struct for it to have the shape.  Procedures can be defined for
+;; shapes and the compiler can then generate implementations for each
+;; procedure/struct combination used in the code.
 
-;; the above set procedure overloads for slices and fixed-arrays can
+;; The above set procedure overloads for slices and fixed-arrays can
 ;; be replaced with a single definition that uses SliceShape. It works
 ;; also for DynamicArray.
 
 (shape [SliceShape [:T]]
-       :pointer [:T :*]
-       :length :i64)
+  :pointer [:T :*]
+  :length :i64)
 
 (procedure set [slice-shape [SliceShape [:T]]
                 index :i64
@@ -310,3 +315,45 @@
   (store (pointer-add (:pointer slice-shape)
                       (* index (size-of :T)))
          value))
+
+(procedure get [slice-shape [SliceShape [:T]]
+                index :i64]
+  (assert (< index (:length slice-shape)))
+  (load (pointer-add (:pointer slice-shape)
+                     (* index (size-of :T)))))
+
+;; ------- INTERFACES --------
+
+;; Interfaces define what procedurs should be defined for a set of
+;; types to conform to an interface. In contrast to interfaces in
+;; object oriented languages, there can be many type parameters and
+;; they can be used at any positions in the procedure argument lists.
+
+(interface [IndexableCollection :T]
+  (set [indexable-collection :T
+        index :i64
+        value :T])
+  (get [indexable-collection :T
+        index :i64]))
+
+(procedure update [indexable-collection [IndexableCollection :T]
+                   index :i64]
+  (set indexable-collection index
+       (a-procedure (get indexable-collection index))))
+
+
+(interface [Conversion :From :To]
+  (convert [from :From] :To))
+
+(procedure convert [float :i64] :f64
+  ;; TODO
+  )
+
+(procedure convert-all [from [IndexableCollection [Conversion :From]]
+                        to [IndexableCollection [Conversion :To]]]
+  (assert (<= (:length from)
+              (:length to)))
+  (let [index :i64 0]
+    (while (< index (:length from))
+      (set to index
+           (convert (get from index))))))
