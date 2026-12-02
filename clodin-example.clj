@@ -245,24 +245,47 @@
 
 (struct [DynamicArray :T]
   :pointer [:T :*]
-  :capacity :i64
-  :length :i64)
+  :length :i64
+  :capacity :i64)
 
 (procedure update [pointer [:T :*]
                    a-procedure [procedure [value :T] :T]]
   (store pointer
          (a-procedure (load pointer))))
 
-(procedure update [slice [:T :N]
+(procedure set [slice [Slice [:T]]
+                index :i64
+                value :T]
+  (assert (< index (:length slice)))
+  (store (pointer-add (:pointer slice)
+                      (* index (size-of :T)))
+         value))
+
+(procedure set [fixed-array [:T :N]
+                index :i64
+                value :T]
+  (assert (< index :N))
+  (store (pointer-add (:pointer fixed-array)
+                      (* index (size-of :T)))
+         value))
+
+(shape [SliceShape [:T]]
+       :pointer [:T :*]
+       :length :i64)
+
+(procedure set [slice-shape [SliceShape [:T]]
+                index :i64
+                value :T]
+  (assert (< index (:length slice-shape)))
+  (store (pointer-add (:pointer slice-shape)
+                      (* index (size-of :T)))
+         value))
+
+(procedure update [slice [Slice [:T]]
                    index :i64
                    a-procedure [procedure [value :T] :T]]
-  (assert (< index (:length slice)))
-
-  (let [element-pointer (pointer-add (:pointer slice)
-                                     (* index
-                                        (size-of :T)))])
-  (store element-pointer
-         (a-procedure (load element-pointer))))
+  (set slice index
+       (a-procedure (get sclice index))))
 
 (procedure map! [array [DynamicArray :T]
                  a-procedure [procedure [value :T] :T]]
