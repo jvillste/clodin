@@ -14,8 +14,8 @@
   procedures the print runtime calls, because compiling the first print
   loads clodin.runtime."
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
-  (:refer-clojure :exclude [not])
-  (:require [clodin.compiler :refer [defproc extern]]))
+  (:refer-clojure :exclude [not min max])
+  (:require [clodin.compiler :refer [defproc extern macro]]))
 
 (defproc not [value :boolean]
   (= false value))
@@ -86,3 +86,30 @@
 
 (defproc max-f32 [a :f32 b :f32]
   (llvm.maxnum.f32 a b))
+
+;; min and max are generated because their only difference is the intrinsic
+;; and the chain length. The macro expands to an ordinary top-level do block,
+;; so every generated definition is a normal clodin procedure.
+(macro def-min-max-overloads [operator]
+  (let [types [:i64 :i32 :f64 :f32]
+        argument-symbols '[a b c d]
+        intrinsic-symbol (fn [type]
+                           (symbol (str "llvm."
+                                        (cond
+                                          (= operator 'min)
+                                          (if (#{:f64 :f32} type) "minnum" "smin")
+                                          (= operator 'max)
+                                          (if (#{:f64 :f32} type) "maxnum" "smax"))
+                                        "." (name type))))]
+    `(do
+       ~@(for [type types
+               arity (range 1 5)]
+           (let [arguments (take arity argument-symbols)
+                 params (mapcat (fn [argument] [argument type]) arguments)
+                 body (reduce (fn [accumulate argument]
+                                (list (intrinsic-symbol type) accumulate argument))
+                              (first arguments) (rest arguments))]
+             `(defproc ~operator [~@params] ~body))))))
+
+(def-min-max-overloads min)
+(def-min-max-overloads max)

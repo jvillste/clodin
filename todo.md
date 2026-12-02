@@ -64,18 +64,8 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 
 - [ ] Implement "label" and "goto" and let all other control flow
       statements be macros over them.
-- [ ] Replace the sqrt, abs, min and max compiler forms with overloaded
-      procedures in clodin.core. The forms now only unify operands and
-      dispatch to core procedures, and procedures overload by parameter type
-      and arity, so the remaining work is the core overloads themselves.
-
-  Overload min and max by parameter type and arity. Each fixed arity from one
-  to four chains the intrinsic calls directly; one operand returns the value
-  unchanged. Do not implement this fold as a runtime loop: the generated code
-  must stay the same as the current compiler-side fold. For more than four
-  operands, either keep the compiler-time expansion or add a separate
-  pointer-and-count fallback and accept that it is the slow path. A real
-  variadic procedure would need va_list/va_arg support and is not planned yet.
+- [ ] Replace the sqrt and abs compiler forms with overloaded procedures
+      in clodin.core. min and max already are generated overloads.
 
 ## Core library compilation
 
