@@ -60,6 +60,11 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 - Offline builds export plain symbols, so short names must be unique across one
   executable or library, and AOT output has no hot reload.
 
+## Keeping the compiler forms few and simple
+
+- [ ] Implement "label" and "goto" and let all other control flow
+      statements be macros over them.
+
 ## Correctness gaps
 
 - [ ] Give raw memory access explicit alignment rules.
