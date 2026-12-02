@@ -98,6 +98,24 @@
       (set value (+ value 1.0)))
     sum))
 
+;; do, label and goto are the primitives the while macro expands to.
+(defproc do-value []
+  (do 1 2 3))
+
+(defproc forward-goto [value :i64]
+  (do
+    (goto forward-goto-end)
+    (label forward-goto-end)
+    value))
+
+(defproc while-ir-probe [limit :i64]
+  (let [sum :i64 0
+        index :i64 0]
+    (while (< index limit)
+      (set sum (+ sum index))
+      (set index (+ index 1)))
+    sum))
+
 (defproc fill-i64 [pointer :ptr value :i64 count :i64]
   (let [index :i64 0]
     (while (< index count)
@@ -565,6 +583,28 @@
   (is (= 0 (sum-to 0)))
   (is (= 5 (count-down 5)))
   (is (= 6.0 (sum-floats-while 4.0))))
+
+(deftest test-do-label-goto
+  (testing "do compiles its forms in order and returns the last value"
+    (is (= 3 (do-value))))
+
+  (testing "a goto may target a label defined later"
+    (is (= 42 (forward-goto 42))))
+
+  (testing "duplicate and undefined labels are compile errors"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"defined more than once"
+                          (compiler/define-proc! "clodin.compiler"
+                            "duplicate-label-probe" [] []
+                            '[(do (label again) (label again))] nil false)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has no label missing"
+                          (compiler/define-proc! "clodin.compiler"
+                            "missing-label-probe" [] []
+                            '[(goto missing)] nil false))))
+
+  (testing "the while macro emits no unreachable join block"
+    (let [ir ((requiring-resolve 'clodin.inspect/llvm-ir) "while-ir-probe")]
+      (is (string/includes? ir "br i1"))
+      (is (not (string/includes? ir "unreachable"))))))
 
 (deftest test-while-with-memory
   (let [arena (Arena/ofShared)

@@ -14,7 +14,7 @@
   procedures the print runtime calls, because compiling the first print
   loads clodin.runtime."
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
-  (:refer-clojure :exclude [not min max])
+  (:refer-clojure :exclude [not min max while])
   (:require [clodin.compiler :refer [defproc extern macro]]))
 
 (defproc not [value :boolean]
@@ -113,3 +113,18 @@
 
 (def-min-max-overloads min)
 (def-min-max-overloads max)
+
+;; `while` is a macro over the if form and the label/goto forms. The two
+;; arms both end in a goto, so the if produces no dead join block. The end
+;; label is a live forward target from the false arm.
+(macro while [condition & body]
+  (let [loop-label (gensym "while-loop")
+        end-label (gensym "while-end")]
+    `(do
+       (label ~loop-label)
+       (if ~condition
+         (do
+           ~@body
+           (goto ~loop-label))
+         (goto ~end-label))
+       (label ~end-label))))

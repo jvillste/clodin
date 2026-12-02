@@ -56,9 +56,9 @@
   mutated with (set name value). A binding may also be written as
   (let [name type value ...]): the declared type is then checked against the
   value instead of inferred from it. A binding written without a type takes the
-  type of its initial value, so a value that produces none, such as a when or a
   :void call, cannot be bound. Loops are written with
-  (while condition body...).
+  (while condition body...), a macro in clodin.core over do, label, goto and
+  if.
 
   Every procedure and global is registered under a qualified name,
   namespace/name, and its native symbol carries the namespace too, as
@@ -105,10 +105,15 @@
   position, where the if's own value is discarded, both arms are compiled as
   statements, so their values are dropped and the arms need not agree in type.
   A body form that is not the last one is in statement position, as are the
-  bodies of when and while, and the body of a procedure declared :void.
+  bodies of when and do, and the body of a procedure declared :void.
 
   (when condition body...) runs its body only when the condition is true and
   produces no value; use if when a value is needed.
+
+  (do form...) compiles forms in sequence and produces the last form's value.
+  (label name) starts a function-scoped basic block and (goto name) branches
+  to it. A goto may target a label defined later. They are statements and
+  produce no value. Duplicate labels and undefined targets are compile errors.
 
   (not value) negates a :boolean and (is-null pointer) tests address zero.
   Both are procedures in clodin.core, written in clodin itself like
@@ -160,7 +165,7 @@
                               MemoryLayout MemorySegment SymbolLookup ValueLayout)
            (java.lang.invoke MethodHandles MethodType)))
 
-(declare compile-expression compile-body compile-statement
+(declare compile-expression compile-body compile-statement compile-do
          form-type resolve-overload-for-forms)
 
 ;;; ---------------------------------------------------------------------------
@@ -1595,6 +1600,7 @@
             (-> state
                 (update :callees merge (:callees arm-state))
                 (update :globals into (:globals arm-state))
+                (update :labels merge (:labels arm-state))
                 (update :string-counter max (:string-counter arm-state))))
           state
           arm-states))
@@ -1633,10 +1639,9 @@
   useful in one case need not be the same as in another. No phi is built and
   the form produces no value.
 
-  An arm that ends in a terminator, such as an early return, never reaches the
-  join block. It contributes no incoming phi value, and its type is compatible
-  with the other arm's. If both arms terminate, the whole form diverges and the
-  join block is marked unreachable.
+  An arm that ends in a terminator, such as a return or a goto, never reaches
+  the join block. If both arms terminate there is no join block at all: the
+  form diverges and a following label can resume a reachable path.
 
   A value arm is compiled expecting expected-type, so an arm that is a literal
   can adopt the type the surrounding form wants."
@@ -1648,11 +1653,9 @@
         (compile-boolean-condition state environment condition-form "if")
         {:keys [context function builder arena]} state
         then-block (llvm/new-block context arena "if.then")
-        else-block (llvm/new-block context arena "if.else")
-        join-block (llvm/new-block context arena "if.join")]
+        else-block (llvm/new-block context arena "if.else")]
     (llvm/append-block function then-block)
     (llvm/append-block function else-block)
-    (llvm/append-block function join-block)
     (llvm/build-cond-br builder condition-value then-block else-block)
     (llvm/position-at-end builder then-block)
     (let [compile-arm (if value-needed?
@@ -1667,57 +1670,126 @@
           (compile-arm (assoc state :current-block else-block) environment else-form)
           then-diverges? (arm-diverges? then-state)
           else-diverges? (arm-diverges? else-state)
-          ;; A statement if discards both arm values, so their types are
-          ;; irrelevant and there is nothing to merge.
+          merged-state (merge-branch-state state [then-state else-state])
           result-type (when value-needed?
                         (branch-result-type "if" then-type else-type
-                                            then-diverges? else-diverges?))
-          join-state (-> (merge-branch-state state [then-state else-state])
-                         (assoc :current-block join-block
-                                :terminated? false))]
+                                            then-diverges? else-diverges?))]
       (cond
         (and then-diverges? else-diverges?)
-        (do
-          ;; Neither arm reaches the join block. A block still has to end in a
-          ;; terminator, so mark the join unreachable and make the form
-          ;; diverge. This is the shape (if c (return 1) (return 2)).
-          (llvm/position-at-end builder join-block)
-          (llvm/build-unreachable builder)
-          [(assoc join-state :terminated? true :result-value nil :return-type nil)
-           nil nil])
-
-        else-diverges?
-        (do
-          ;; Only the then arm falls through, so the join has one predecessor
-          ;; and its value can be used directly: dominance already guarantees
-          ;; this arm ran.
-          (llvm/position-at-end builder (:current-block then-state))
-          (llvm/build-br builder join-block)
-          (llvm/position-at-end builder join-block)
-          [join-state then-value result-type])
-
-        then-diverges?
-        (do
-          (llvm/position-at-end builder (:current-block else-state))
-          (llvm/build-br builder join-block)
-          (llvm/position-at-end builder join-block)
-          [join-state else-value result-type])
+        [(assoc merged-state
+                :current-block (:current-block then-state)
+                :terminated? true
+                :result-value nil
+                :return-type nil)
+         nil nil]
 
         :else
-        (do
-          ;; Branch from each arm's own final block: a nested branching form
-          ;; inside an arm may have moved the builder past its first block.
-          (llvm/position-at-end builder (:current-block else-state))
-          (llvm/build-br builder join-block)
-          (llvm/position-at-end builder (:current-block then-state))
-          (llvm/build-br builder join-block)
-          (llvm/position-at-end builder join-block)
-          (if result-type
-            (let [phi (llvm/build-phi builder (llvm/type-for context result-type) arena)]
-              (llvm/add-incoming phi arena [then-value else-value]
-                                 [(:current-block then-state) (:current-block else-state)])
-              [join-state phi result-type])
-            [join-state nil nil]))))))
+        (let [join-block (llvm/new-block context arena "if.join")
+              join-state (assoc merged-state
+                               :current-block join-block
+                               :terminated? false)]
+          (llvm/append-block function join-block)
+          (cond
+            else-diverges?
+            (do
+              ;; Only the then arm falls through, so the join has one
+              ;; predecessor and its value can be used directly.
+              (llvm/position-at-end builder (:current-block then-state))
+              (llvm/build-br builder join-block)
+              (llvm/position-at-end builder join-block)
+              [join-state then-value result-type])
+
+            then-diverges?
+            (do
+              (llvm/position-at-end builder (:current-block else-state))
+              (llvm/build-br builder join-block)
+              (llvm/position-at-end builder join-block)
+              [join-state else-value result-type])
+
+            :else
+            (do
+              ;; Branch from each arm's own final block: a nested branching
+              ;; form inside an arm may have moved the builder past its first
+              ;; block.
+              (llvm/position-at-end builder (:current-block else-state))
+              (llvm/build-br builder join-block)
+              (llvm/position-at-end builder (:current-block then-state))
+              (llvm/build-br builder join-block)
+              (llvm/position-at-end builder join-block)
+              (if result-type
+                (let [phi (llvm/build-phi builder
+                                          (llvm/type-for context result-type)
+                                          arena)]
+                  (llvm/add-incoming phi arena [then-value else-value]
+                                     [(:current-block then-state)
+                                      (:current-block else-state)])
+                  [join-state phi result-type])
+                [join-state nil nil]))))))))
+
+(defn- label-form?
+  "True for a (label name) form, which may resume execution after a
+  terminated block."
+  [form]
+  (and (seq? form) (= 'label (first form))))
+
+(defn- label-name
+  "Validates and returns the symbol a label or goto form names."
+  [expression form-name]
+  (when-not (= 2 (count expression))
+    (throw (ex-info (str form-name " expects a label name" {:expression expression}))))
+  (let [label-name (second expression)]
+    (when-not (symbol? label-name)
+      (throw (ex-info (str form-name " label must be a symbol, got "
+                           (pr-str label-name))
+                      {:expression expression :label label-name})))
+    label-name))
+
+(defn- compile-label
+  "Compiles (label name) as a basic block. A label is function scoped and
+  may be the target of a forward goto. A duplicate definition is an error.
+  Falling through from the current block branches to the label block."
+  [state environment expression]
+  (let [label (label-name expression "label")
+        {:keys [context function builder arena labels]} state
+        existing (get labels label)]
+    (when (:defined? existing)
+      (throw (ex-info (str "Label " label " is defined more than once")
+                      {:label label})))
+    (let [block (or (:block existing)
+                    (llvm/new-block context arena (str "label." label)))]
+      (when-not existing
+        (llvm/append-block function block))
+      (when-not (:terminated? state)
+        (llvm/build-br builder block))
+      (llvm/position-at-end builder block)
+      [(assoc state
+              :current-block block
+              :terminated? false
+              :labels (assoc labels label {:block block :defined? true})
+              :result-value nil
+              :return-type nil)
+       nil nil])))
+
+(defn- compile-goto
+  "Compiles (goto name) as an unconditional branch. A forward target gets
+  its block created now and is filled in when its label is reached."
+  [state environment expression]
+  (let [label (label-name expression "goto")
+        {:keys [context function builder arena labels]} state
+        existing (get labels label)
+        block (or (:block existing)
+                  (llvm/new-block context arena (str "label." label)))]
+    (when-not existing
+      (llvm/append-block function block))
+    (llvm/build-br builder block)
+    [(assoc state
+            :labels (assoc labels label
+                           {:block block
+                            :defined? (boolean (:defined? existing))})
+            :terminated? true
+            :result-value nil
+            :return-type nil)
+     nil nil]))
 
 (defn- compile-when
   "Compiles (when condition body...) as a real branch with no else arm: the
@@ -1753,40 +1825,6 @@
                     :return-type nil))
          nil nil]))))
 
-(defn- compile-while
-  "Compiles (while condition body...) into a condition block, a body block
-  and an end block. The condition must be a :boolean."
-  [state environment expression]
-  (let [condition-form (second expression)
-        body-forms (drop 2 expression)]
-    ;; Check arity, not truthiness: the literal condition false is valid.
-    (when (< (count expression) 2)
-      (throw (ex-info "while expects a condition" {:expression expression})))
-    (let [{:keys [context function builder arena] :as state} state
-          condition-block (llvm/new-block context arena "while.cond")
-          body-block (llvm/new-block context arena "while.body")
-          end-block (llvm/new-block context arena "while.end")]
-      (llvm/append-block function condition-block)
-      (llvm/append-block function body-block)
-      (llvm/append-block function end-block)
-      ;; branch from the current block to the condition block
-      (llvm/build-br builder condition-block)
-      (llvm/position-at-end builder condition-block)
-      (let [state (assoc state :current-block condition-block)
-            [state condition-value condition-type]
-            (compile-expression state environment condition-form)]
-        (when-not (= :boolean condition-type)
-          (throw (ex-info (str "while condition must be a comparison, got " condition-type)
-                          {:type condition-type})))
-        (llvm/build-cond-br builder condition-value body-block end-block)
-        (llvm/position-at-end builder body-block)
-        (let [state (assoc state :current-block body-block)
-              state (compile-body state environment body-forms false)]
-          (llvm/build-br builder condition-block)
-          (llvm/position-at-end builder end-block)
-          (let [state (assoc state :current-block end-block
-                             :result-value nil :return-type nil)]
-            [state nil nil]))))))
 
 (defn- compile-expression
   "Compiles one form and returns [state value type].
@@ -1854,7 +1892,9 @@
          (= operator 'println) (compile-print state environment expression true)
          (= operator 'if) (compile-if state environment expression true expected-type)
          (= operator 'when) (compile-when state environment expression)
-         (= operator 'while) (compile-while state environment expression)
+         (= operator 'do) (compile-do state environment expression true expected-type)
+         (= operator 'label) (compile-label state environment expression)
+         (= operator 'goto) (compile-goto state environment expression)
          :else (compile-call state environment operator (rest expression))))
      :else (throw (ex-info (str "Unsupported clodin expression: " expression)
                            {:expression expression})))))
@@ -1862,13 +1902,16 @@
 (defn- compile-body
   "Compiles the body expressions in order and returns the emitter state
   extended with the result value and return type of the last expression.
-  A body form that produces no value, such as set or while, leaves the
+  A body form that produces no value, such as set or a label, leaves the
   result value nil.
 
   Every form but the last is compiled in statement position, because its value
   is discarded. value-needed? false does the same for the last form, for a body
-  whose value is discarded too: a when or while body, or the body of a
-  procedure declared :void.
+  whose value is discarded too: a when or do body, or the body of a procedure
+  declared :void.
+
+  Once a form terminates the current block, ordinary forms are skipped, but a
+  label resumes compilation because it starts a new reachable block.
 
   expected-type is what the last form's value is wanted as, which a declared
   return type supplies so that a literal body can be the return value."
@@ -1879,20 +1922,26 @@
   ([state environment body-forms value-needed? expected-type]
    (let [last-index (dec (count body-forms))]
      (reduce (fn [state index]
-               ;; Once a form has terminated the block, later forms are
-               ;; unreachable and must not append to it. Early return relies on
-               ;; this; a branch whose arms both terminate also sets the flag.
-               (if (:terminated? state)
-                 state
-                 (let [body-form (nth body-forms index)
-                       [state value type]
-                       (if (and value-needed? (= index last-index))
-                         (compile-expression state environment body-form
-                                             expected-type)
-                         (compile-statement state environment body-form))]
-                   (assoc state :result-value value :return-type type))))
-             (assoc state :result-value nil :return-type nil :terminated? false)
+               (let [body-form (nth body-forms index)]
+                 (if (and (:terminated? state)
+                          (not (label-form? body-form)))
+                   state
+                   (let [[state value type]
+                         (if (and value-needed? (= index last-index))
+                           (compile-expression state environment body-form
+                                               expected-type)
+                           (compile-statement state environment body-form))]
+                     (assoc state :result-value value :return-type type)))))
+             (assoc state :result-value nil :return-type nil)
              (range (count body-forms))))))
+
+(defn- compile-do
+  "Compiles (do form...) as a sequence. Earlier forms are statements and the
+  last form supplies the value unless value-needed? is false."
+  [state environment expression value-needed? expected-type]
+  (let [state (compile-body state environment (rest expression)
+                           value-needed? expected-type)]
+    [state (:result-value state) (:return-type state)]))
 
 (defn- compile-statement
   "Compiles a form for its side effects only: any value it produces is
@@ -1909,6 +1958,7 @@
     (cond
       (= operator 'if) (compile-if state environment expression false nil)
       (= operator 'let) (compile-let state environment expression false)
+      (= operator 'do) (compile-do state environment expression false nil)
       :else (let [[state _value _type] (compile-expression state environment expression)]
               [state nil nil]))))
 
@@ -1916,9 +1966,9 @@
   "The names the compiler lowers itself. A definition may shadow one, because
   an unqualified reference always means the form, so a procedure or global
   with one of these names is reachable only by its qualified name."
-  '#{+ - * / < <= > >= = if when while let set load store pointer-add
-     buffer-get buffer-set to-pointer to-float to-f32 to-i32 to-i64 sqrt abs
-     print println stack-allocate pointer-call})
+  '#{+ - * / < <= > >= = if when do label goto let set load store
+     pointer-add buffer-get buffer-set to-pointer to-float to-f32 to-i32
+     to-i64 sqrt abs print println stack-allocate pointer-call})
 
 (def ^:private form-type-rules
   "How form-type types a compiler form whose result type is fixed or comes
@@ -1954,13 +2004,14 @@
     print nil
     println nil
     when nil
-    while nil})
+    label nil
+    goto nil})
 
 (def ^:private form-type-specials
   "The compiler forms whose result type form-type reads from the shape of the
   form itself: the element type of a memory access, the body of a let, the
-  arms of an if and the signature of a pointer call."
-  '#{load buffer-get let if pointer-call})
+  arms of an if, the sequence of a do and the signature of a pointer call."
+  '#{load buffer-get let if do pointer-call})
 
 (deftest test-form-type-rules-cover-every-compiler-form
   (is (= compiler-forms
@@ -2007,6 +2058,10 @@
                         (rest form))
                   (form-type environment (second form)))
               rule))
+
+          (= operator 'do)
+          (when (seq (rest form))
+            (form-type environment (last form)))
 
           (= operator 'load) (second form)
           (= operator 'buffer-get) (nth form 2)
@@ -2213,15 +2268,25 @@
         (get @macro-registry qualified))))
 
 (defn- normalize-macro-symbol
-  "Syntax quote resolves an unqualified symbol to clojure.core/name. When
-  clodin has a form, procedure or macro with that short name, drop the
-  clojure.core namespace so the generated form means the clodin one."
+  "Syntax quote resolves an unqualified symbol to clojure.core/name, or to a
+  clodin namespace when the name has no Clojure var. When the short name is
+  a compiler form, or a clodin.core form, procedure or macro, drop the
+  namespace so the generated form means the compiler form or core one."
   [form]
-  (if (and (symbol? form)
-           (= "clojure.core" (namespace form))
-           (core-visible-symbol? (symbol (name form))))
-    (symbol (name form))
-    form))
+  (if-not (symbol? form)
+    form
+    (let [short (symbol (name form))
+          symbol-namespace (namespace form)]
+      (cond
+        (and (= "clojure.core" symbol-namespace)
+             (core-visible-symbol? short))
+        short
+
+        (and (= names/core-namespace symbol-namespace)
+             (contains? compiler-forms short))
+        short
+
+        :else form))))
 
 (defn- macroexpand-clodin-form
   "Recursively expands macro calls in form before type elaboration. A macro
@@ -2488,7 +2553,7 @@
                    :function function :entry-block entry-block :current-block entry-block
                    :procedure-name emitted-name :string-counter 0
                    :namespace referring-namespace
-                   :callees {} :globals #{}}
+                   :callees {} :globals #{} :labels {}}
             environment (into {} (map (fn [param-name param-type index]
                                         [param-name {:type param-type
                                                      :value (llvm/get-param function index)
@@ -2498,6 +2563,10 @@
                                (not statement-body?) return-type)
             result-value (:result-value state)
             effective-return-type (or return-type (:return-type state))]
+        (doseq [[label {:keys [defined?]}] (:labels state)]
+          (when-not defined?
+            (throw (ex-info (str "Procedure " name " has no label " label)
+                            {:procedure name :label label}))))
         (when (and (not (:terminated? state))
                    effective-return-type return-type result-value
                    (not= return-type (:return-type state)))

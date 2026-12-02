@@ -62,8 +62,13 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 
 ## Keeping the compiler forms few and simple
 
-- [ ] Implement "label" and "goto" and let all other control flow
-      statements be macros over them.
+- [ ] Decide whether raw `goto` may jump into a `let` initializer and skip
+      it. The while macro only jumps across scopes, but a user-written goto
+      can currently enter one.
+
+- [ ] Add `break` and `continue` as macros over `label` and `goto`, with
+      `gensym` labels for the enclosing loop.
+
 - [ ] Replace the sqrt and abs compiler forms with overloaded procedures
       in clodin.core. min and max already are generated overloads.
 
