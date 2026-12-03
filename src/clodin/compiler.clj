@@ -79,8 +79,17 @@
   without a namespace. A procedure that lives elsewhere is called by its
   qualified name:
 
-  (defproc my.ns/report [value :i64] :void
-    (clodin.core/print-i64 value))
+  (defproc my.ns/log [value :i64] :void
+    (println \"log: \" value))
+
+  (defproc other.ns/report [value :i64] :void
+    (my.ns/log value))
+
+  A procedure defined with defproc- is private to its namespace: source in
+  another namespace may not name it, unqualified or qualified, so a private
+  procedure is an implementation detail rather than part of the language.
+  clodin.core defines its sqrt, abs and print helpers that way. A macro
+  expansion may still call one, because only source is checked.
 
   There is no require, refer or alias form yet. A definition may shadow a
   built in form such as let or stack-allocate, but an unqualified reference
@@ -2496,6 +2505,73 @@
                                    (rest form))))]
       (if (meta form) (with-meta elaborated (meta form)) elaborated))))
 
+(defn- private-procedure?
+  "True when qualified-name names a procedure that is private to its namespace.
+  A name is private when any of its overloads was defined with defproc-."
+  [qualified-name]
+  (boolean (some :private (procedure-overloads qualified-name))))
+
+(defn- check-private-reference
+  "Throws when operator names a private procedure of another namespace."
+  [environment operator]
+  (when (and (symbol? operator) (some? (get environment ::namespace)))
+    (let [referring-namespace (get environment ::namespace)
+          qualified (names/resolve-name referring-namespace operator
+                                        #(seq (procedure-overloads %)))
+          defining-namespace (names/qualified-namespace qualified)]
+      (when (and qualified
+                 (not= referring-namespace defining-namespace)
+                 (private-procedure? qualified))
+        (throw (ex-info (str "The procedure " qualified " is private to "
+                             defining-namespace)
+                        {:procedure qualified
+                         :namespace referring-namespace}))))))
+
+(defn- check-private-references
+  "Refuses every reference to a private procedure of another namespace in a
+  source form.
+
+  The check runs on source, before macro expansion, so it covers what a
+  programmer writes and not what a macro returns: an expansion may call the
+  private procedures of the macro's namespace, which is how print and sqrt
+  reach their helpers. A source form that a macro splices into its expansion
+  was checked here first, because it was source too."
+  [environment form]
+  (cond
+    (seq? form)
+    (do (check-private-reference environment (first form))
+        (run! #(check-private-references environment %) (rest form)))
+    (vector? form) (run! #(check-private-references environment %) form)
+    (map? form) (run! #(check-private-references environment %) (vals form))
+    :else nil))
+
+(deftest test-check-private-references
+  (let [environment {::namespace "clodin.core"}]
+    (testing "a compiler form and a public procedure pass"
+      (is (nil? (check-private-references environment '(let [value 1] value))))
+      (is (nil? (check-private-references
+                 environment '(clodin.core/is-null (to-pointer 0))))))
+    (testing "a private procedure of the same namespace passes"
+      (with-redefs [procedure-overloads
+                    (fn [qualified]
+                      (when (= "clodin.core/private-helper" qualified)
+                        [{:name "private-helper" :private true}]))]
+        (is (nil? (check-private-references
+                   environment '(private-helper 1))))
+        (testing "but not from another namespace, qualified or not"
+          (is (thrown-with-msg?
+               clojure.lang.ExceptionInfo #"private to clodin.core"
+               (check-private-references
+                {::namespace "my.ns"} '(clodin.core/private-helper 1))))
+          (is (thrown-with-msg?
+               clojure.lang.ExceptionInfo #"private to clodin.core"
+               (check-private-references {::namespace "my.ns"} '(private-helper 1)))))
+        (testing "and not when it is an operand of a macro call"
+          (is (thrown-with-msg?
+               clojure.lang.ExceptionInfo #"private to clodin.core"
+               (check-private-references
+                {::namespace "my.ns"} '(when true (private-helper 1))))))))))
+
 (defn- prepare-body-forms
   "Macroexpands source-forms with the expected type and value context of
   the last form and elaborates the result. Returns
@@ -2505,6 +2581,7 @@
   ([environment source-forms expected-type]
    (prepare-body-forms environment source-forms true expected-type))
   ([environment source-forms value-needed? expected-type]
+   (run! #(check-private-references environment %) source-forms)
    (let [dependencies (atom #{})
          expanded (binding [*macro-dependencies* dependencies]
                     (macroexpand-body-forms environment source-forms
@@ -3083,8 +3160,13 @@
   whole module is rebuilt lazily on the next call. In reloadable mode the
   stub is installed on first definition and a redefinition installs one new
   body. A return type change re-emits every body because inferred return
-  types must settle across the whole call graph."
-  [namespace name param-names param-types body-forms explicit-return-type static?]
+  types must settle across the whole call graph.
+
+  private? marks the procedure as an implementation detail of its namespace:
+  source in another namespace cannot name it, though a macro expansion can.
+  It is optional and defaults to false."
+  [namespace name param-names param-types body-forms explicit-return-type static?
+   & [private?]]
   (names/valid-short-name! "Procedure" name)
   ;; clodin.core holds the procedures visible unqualified everywhere, such as
   ;; not, so it has to be loaded before a body that may call one is compiled.
@@ -3138,6 +3220,7 @@
                     :source-ast source-forms
                     :ast body-forms
                     :macros macro-dependencies
+                    :private (boolean private?)
                     :kind (if static? :static :reloadable)}]
     (locking compile-lock
       (let [qualified (names/qualified-name namespace name)
@@ -3921,8 +4004,10 @@
   returns the clojure defn form that calls it. namespace is the namespace
   the procedure is defined in, used by build-executable! to select
   procedures. The wrapper has one arity for every registered overload arity
-  and dispatches by runtime argument types through invoke-procedure."
-  [namespace name params body]
+  and dispatches by runtime argument types through invoke-procedure. A
+  private procedure gets a private wrapper, so Clojure code cannot reach it
+  by its short name either."
+  [namespace name params body private?]
   (when-not (symbol? name)
     (throw (ex-info "Procedure name must be a symbol" {:name name})))
   (when (contains? compiler-forms name)
@@ -3942,13 +4027,14 @@
         body-forms (if explicit-return-type (next body) body)]
     (define-proc! namespace (str name) param-names param-types body-forms
       explicit-return-type
-      (boolean (:static (meta name))))
+      (boolean (:static (meta name)))
+      private?)
     (let [qualified (names/qualified-name namespace (str name))
           arities (->> (procedure-overloads qualified)
                        (map (comp count :param-types))
                        distinct
                        sort)]
-      `(defn ~name
+      `(defn ~(if private? (vary-meta name assoc :private true) name)
          ~@(for [arity arities
                  :let [arguments (mapv (fn [index]
                                          (gensym (str "argument" index)))
@@ -4012,7 +4098,8 @@
   symbol, later ones append a suffix derived from their parameter types.
   Calls from the same namespace and from clodin.core may use the short name;
   a call from anywhere else must be written qualified, for example
-  (other.ns/name value).
+  (other.ns/name value). Use defproc- instead to keep a procedure out of that
+  surface: a private procedure can only be named from its own namespace.
 
   At macroexpansion time the body is type checked (untyped constant
   integers are 64 bit integers) and rendered as llvm ir through the LLVM C
@@ -4046,7 +4133,24 @@
   ...]), which is then checked instead of inferred. Loops are written with
   (while condition body...)."
   [name params & body]
-  (defproc-form (str *ns*) name params body))
+  (defproc-form (str *ns*) name params body false))
+
+(defmacro defproc-
+  "Defines a native clodin procedure that is private to its namespace.
+
+  (defproc- scratch [] :ptr (stack-allocate 64 8))
+
+  A private procedure is an implementation detail rather than part of the
+  language: its own namespace calls it by its short or qualified name, and
+  every other namespace is refused, whether it writes the short name or the
+  qualified one. A macro may still emit a call to one, because only source is
+  checked and an expansion is not source. That is how print and sqrt reach
+  their helpers.
+
+  Everything else works like defproc: overloads, an inferred or declared
+  return type, and the Clojure wrapper, which is marked private too."
+  [name params & body]
+  (defproc-form (str *ns*) name params body true))
 
 ;;; if and to-f32 support
 
@@ -4441,7 +4545,7 @@
           warnings (with-out-str
                      (binding [*err* *out*]
                        (defproc-form namespace 'stack-allocate []
-                         '[(to-i32 0)])))]
+                         '[(to-i32 0)] false)))]
       (try
         (is (string/includes? warnings "shadows the compiler form"))
         (is (= :i32 (:return-type (get @procedure-registry

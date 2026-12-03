@@ -187,6 +187,14 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
   this is only meaningful for a global that native code never writes, and
   validators would apply to JVM writes only.
 
+- [ ] Private globals.
+
+  `defproc-` hides a procedure from every other namespace, so `clodin-write`
+  should be hideable the same way. The check cannot live in the source prepass
+  that procedures use, because a bare symbol is a local or a global depending
+  on the scope, so it belongs where the scope is known: the global branch of
+  compile-local-reference, compile-set and form-type.
+
 ## Language
 
 - [ ] Add a `return` statement.
@@ -210,6 +218,14 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
   calls.
 
 - [ ] Add `for` as a macro that lowers to `let` + `while`.
+
+- [ ] Private macros.
+
+  `defproc-` hides a procedure from every other namespace. `def-min-max-overloads`
+  is the same kind of implementation detail but any namespace can call it. A
+  private macro needs only a flag in the macro registry and a check in
+  resolve-macro-name, because a macro is resolved before codegen and never
+  reaches it.
 
 - [ ] Allow variadic pointer calls.
 

@@ -10,6 +10,12 @@
   and phi, sqrt and abs dispatch on the operand type, and buffer-get and
   buffer-set scale an index by the element size.
 
+  Only not, is-null and the generated min and max overloads are public
+  procedures. Everything else here is a defproc- helper that the macros above
+  lower to: sqrt-f64 and abs-i64, the print procedures and min-i64. Another
+  namespace cannot name one, so the public names are the language and the
+  rest are implementation details.
+
   The file is written bottom up: the first procedures use only the few forms
   the compiler provides, and later ones build on the procedures above them.
   The math procedures at the bottom call LLVM intrinsics through ordinary
@@ -19,7 +25,7 @@
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
   (:refer-clojure :exclude [not min max while])
   (:require [clodin.compiler :as compiler
-             :refer [defproc defvar extern macro]]
+             :refer [defproc defproc- defvar extern macro]]
             [clodin.names :as names]))
 
 (defproc not [value :boolean]
@@ -110,26 +116,26 @@
 (extern llvm.smax.i32 [:i32 :i32] :i32)
 
 ;; Integer abs has no one-argument intrinsic, so it is written in clodin.
-(defproc abs-i64 [value :i64]
+(defproc- abs-i64 [value :i64]
   (if (< value 0)
     (- 0 value)
     value))
 
-(defproc abs-i32 [value :i32]
+(defproc- abs-i32 [value :i32]
   (if (< value 0)
     (- 0 value)
     value))
 
-(defproc abs-f64 [value :f64]
+(defproc- abs-f64 [value :f64]
   (llvm.fabs.f64 value))
 
-(defproc abs-f32 [value :f32]
+(defproc- abs-f32 [value :f32]
   (llvm.fabs.f32 value))
 
-(defproc sqrt-f64 [value :f64]
+(defproc- sqrt-f64 [value :f64]
   (llvm.sqrt.f64 value))
 
-(defproc sqrt-f32 [value :f32]
+(defproc- sqrt-f32 [value :f32]
   (llvm.sqrt.f32 value))
 
 ;; sqrt and abs pick the procedure above that implements them for the operand
@@ -154,28 +160,28 @@
       (throw (ex-info (str "abs expects a number, got " (or type "no value"))
                       {:type type :form &form})))))
 
-(defproc min-i64 [a :i64 b :i64]
+(defproc- min-i64 [a :i64 b :i64]
   (llvm.smin.i64 a b))
 
-(defproc max-i64 [a :i64 b :i64]
+(defproc- max-i64 [a :i64 b :i64]
   (llvm.smax.i64 a b))
 
-(defproc min-i32 [a :i32 b :i32]
+(defproc- min-i32 [a :i32 b :i32]
   (llvm.smin.i32 a b))
 
-(defproc max-i32 [a :i32 b :i32]
+(defproc- max-i32 [a :i32 b :i32]
   (llvm.smax.i32 a b))
 
-(defproc min-f64 [a :f64 b :f64]
+(defproc- min-f64 [a :f64 b :f64]
   (llvm.minnum.f64 a b))
 
-(defproc max-f64 [a :f64 b :f64]
+(defproc- max-f64 [a :f64 b :f64]
   (llvm.maxnum.f64 a b))
 
-(defproc min-f32 [a :f32 b :f32]
+(defproc- min-f32 [a :f32 b :f32]
   (llvm.minnum.f32 a b))
 
-(defproc max-f32 [a :f32 b :f32]
+(defproc- max-f32 [a :f32 b :f32]
   (llvm.maxnum.f32 a b))
 
 ;; min and max are generated because their only difference is the intrinsic
@@ -240,49 +246,49 @@
 
 (defvar clodin-write :ptr nil)
 
-(defproc write-to-out [data :ptr length :i64] :void
+(defproc- write-to-out [data :ptr length :i64] :void
   (if (is-null clodin-write)
     ;; 1 is the file descriptor for stdout, and the literal adapts to the
     ;; :i32 parameter that write declares.
     (write 1 data length)
     (pointer-call clodin-write [:ptr :i64] :void data length)))
 
-(defproc print-bytes [data :ptr length :i64] :void
+(defproc- print-bytes [data :ptr length :i64] :void
   (write-to-out data length))
 
-(defproc print-newline [] :void
+(defproc- print-newline [] :void
   (print-bytes "\n" 1))
 
 ;; snprintf returns the length it would have written, so a truncated format
 ;; would make the write read past the scratch block. Clamping keeps the read
 ;; inside the 32 bytes that were reserved.
-(defproc print-i64 [value :i64] :void
+(defproc- print-i64 [value :i64] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%ld" value)]
     (print-bytes scratch (min-i64 (to-i64 length) 32))))
 
-(defproc print-i32 [value :i32] :void
+(defproc- print-i32 [value :i32] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%d" value)]
     (print-bytes scratch (min-i64 (to-i64 length) 32))))
 
-(defproc print-f64 [value :f64] :void
+(defproc- print-f64 [value :f64] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%g" value)]
     (print-bytes scratch (min-i64 (to-i64 length) 32))))
 
-(defproc print-f32 [value :f32] :void
+(defproc- print-f32 [value :f32] :void
   (print-f64 (to-float value)))
 
 ;; The lengths are the byte counts of "true" and "false". There is no way to
 ;; ask a string literal for its length yet, and strlen after a strlen would
 ;; only repeat the compiler's work.
-(defproc print-bool [value :boolean] :void
+(defproc- print-bool [value :boolean] :void
   (if value
     (print-bytes "true" 4)
     (print-bytes "false" 5)))
 
-(defproc print-cstr [value :ptr] :void
+(defproc- print-cstr [value :ptr] :void
   (when (= false (is-null value))
     (print-bytes value (strlen value))))
 

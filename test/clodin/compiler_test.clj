@@ -19,7 +19,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as string]
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
-            [clodin.compiler :as compiler :refer [defproc extern macro]]
+            [clodin.compiler :as compiler :refer [defproc defproc- extern macro]]
             [clodin.globals :as globals]
             [clodin.print :as print])
   (:import (java.lang.foreign Arena FunctionDescriptor Linker Linker$Option
@@ -248,17 +248,6 @@
 (defproc intrinsic-min-f32 [a :f32 b :f32]
   (llvm.minnum.f32 a b))
 
-;; The math forms dispatch to these core procedures, so calling one
-;; directly checks that the implementation really lives in clodin.core.
-(defproc core-min-f64 [a :f64 b :f64]
-  (min-f64 a b))
-
-(defproc core-min-i64 [a :i64 b :i64]
-  (min-i64 a b))
-
-(defproc core-min-i32 [a :i32 b :i32]
-  (min-i32 a b))
-
 ;; Procedures overload by parameter types and by arity. The definitions
 ;; deliberately interleave types and arities to exercise the registry keys.
 (defproc overloaded-add [value :i64]
@@ -288,9 +277,24 @@
 (defproc overloaded-add-literals []
   (overloaded-add 2 3))
 
+;; A private procedure is an implementation detail of its namespace.
+(defproc- private-double [value :i64]
+  (* value 2))
+
+(defproc uses-private-double [value :i64]
+  (private-double value))
+
 ;; Macros are Clojure functions executed while clodin forms are expanded.
 (macro add-one [expression]
   `(+ ~expression 1))
+
+;; A macro may emit a call to a private procedure, because only source is
+;; checked: the expansion is produced after the source was checked.
+(macro call-private-double [value]
+  `(private-double ~value))
+
+(defproc uses-private-double-through-a-macro [value :i64]
+  (call-private-double value))
 
 (defproc macro-add-one [value :i64]
   (add-one value))
@@ -481,12 +485,7 @@
   (testing "an intrinsic is an ordinary extern declaration"
     (is (= 2.0 (intrinsic-min-f64 5.0 2.0)))
     (is (= 5.0 (intrinsic-max-f64 2.0 5.0)))
-    (is (= 2.0 (intrinsic-min-f32 5.0 2.0))))
-
-  (testing "the math forms dispatch to clodin.core procedures"
-    (is (= 2.0 (core-min-f64 5.0 2.0)))
-    (is (= 3 (core-min-i64 7 3)))
-    (is (= 2 (core-min-i32 5 2)))))
+    (is (= 2.0 (intrinsic-min-f32 5.0 2.0)))))
 
 (deftest test-procedure-overloading
   (testing "parameter types select the overload"
@@ -613,6 +612,32 @@
       (is (= :i32 (compiler/macro-form-type environment '(abs (to-i32 integer)))))
       (is (nil? (compiler/macro-form-type
                  environment '(when flag (set integer 1))))))))
+
+(deftest test-private-procedures
+  (testing "a private procedure is callable from its own namespace"
+    (is (= 6 (uses-private-double 3))))
+
+  (testing "a macro may emit a call to a private procedure"
+    (is (= 8 (uses-private-double-through-a-macro 4))))
+
+  (testing "another namespace cannot name it, qualified or not"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"private to clodin.compiler-test"
+                          (compiler/define-proc! "examples.other" "private-qualified"
+                            ['value] [:i64]
+                            '[(clodin.compiler-test/private-double value)]
+                            nil false)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"private to clodin.core"
+                          (compiler/define-proc! "examples.other" "private-core-helper"
+                            ['value] [:i64]
+                            '[(print-i64 value)]
+                            nil false))))
+
+  (testing "a private procedure is private in every namespace but its own"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"private to clodin.core"
+                          (compiler/define-proc! "clodin.compiler-test" "private-core-qualified"
+                            [] []
+                            '[(clodin.core/print-i64 1)]
+                            nil false)))))
 
 (deftest test-ssa-and-phi
   (testing "a macro can build a value if from ssa and phi"
