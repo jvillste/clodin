@@ -10,18 +10,19 @@
   vector. A layout is a set of memory segments in a shared arena: positions
   and a displacement scratch buffer hold 2 f32s per node (x at index
   2*node, y at 2*node+1), and the neighbour lists live in CSR form
-  (offsets + indices). See `layout-buffers`."
+  (offsets + indices). See `layout-buffers`.
+
+  The counted loops are expanded from the clodin macro `for-index`, and the
+  per-node displacement procedures are defproc- helpers, so the file also
+  shows the current language surface: macros, private procedures, ssa values,
+  let bindings typed from their values, an if in value position and numeric
+  literals read as the type their position expects."
   (:require [clodin.annotate :as annotate]
-            [clodin.compiler :refer [defproc]]
+            [clodin.compiler :refer [defproc defproc- macro]]
             [clodin.inspect :as inspect]
             [clojure.test :refer [deftest is testing]]
             [examples.spring-layout :as spring-layout])
   (:import (java.lang.foreign Arena ValueLayout)))
-
-(def ^:private minimum-distance
-  "Mirrors examples.spring-layout/minimum-distance; used to avoid dividing
-  by zero when two nodes are on top of each other."
-  1.0e-9)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Buffer ergonomics
@@ -83,62 +84,79 @@
           (.getAtIndex (:positions layout) ValueLayout/JAVA_FLOAT (inc (* node-index 2)))])))
 
 ;;; ---------------------------------------------------------------------------
+;;; Native control flow
+;;; ---------------------------------------------------------------------------
+
+;; for-index is a clodin macro, so it runs while a procedure body is
+;; elaborated and produces the let/while/set scaffold the loops below would
+;; otherwise repeat. The end is bound once, so the bound expression is
+;; evaluated once even though the condition is tested every iteration.
+(macro for-index [index-name start end & body]
+  (let [end-name (gensym "end")]
+    `(let [~end-name ~end
+           ~index-name :i64 ~start]
+       (while (< ~index-name ~end-name)
+         ~@body
+         (set ~index-name (+ ~index-name 1))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Native simulation
 ;;; ---------------------------------------------------------------------------
 
-(defproc repulsive-displacement!
+(defproc- repulsive-displacement!
   ;; Writes the displacement that the repulsion of all other nodes causes on
   ;; the node at node-index into its two slots of the displacement-scratch
   ;; buffer. The node repels itself by zero (the displacement is multiplied
   ;; by a zero difference), so every node can be visited in one loop.
   [positions :ptr displacement-scratch :ptr node-count :i64 node-distance :f32 node-index :i64]
-  (let [x :f32 (buffer-get positions :f32 (* node-index 2))
-        y :f32 (buffer-get positions :f32 (+ (* node-index 2) 1))
-        ideal-squared :f32 (* node-distance node-distance)
-        other-index :i64 0
-        displacement-x :f32 (to-f32 0)
-        displacement-y :f32 (to-f32 0)]
-    (while (< other-index node-count)
-      (let [other-x :f32 (buffer-get positions :f32 (* other-index 2))
-            other-y :f32 (buffer-get positions :f32 (+ (* other-index 2) 1))
-            difference-x :f32 (- x other-x)
-            difference-y :f32 (- y other-y)
-            distance-squared :f32 (+ (* difference-x difference-x)
-                                     (* difference-y difference-y))
+  (let [x (buffer-get positions :f32 (* node-index 2))
+        y (buffer-get positions :f32 (+ (* node-index 2) 1))
+        ;; An untyped binding is typed from its value. The accumulators start
+        ;; at a bare float literal, which alone would infer :f64, so their type
+        ;; is written out to keep the accumulation in f32.
+        displacement-x :f32 0.0
+        displacement-y :f32 0.0]
+    ;; ideal-squared does not change in the loop, so an ssa value keeps it in
+    ;; one register instead of a stack slot.
+    (ssa ideal-squared (* node-distance node-distance))
+    (for-index other-index 0 node-count
+      (let [other-x (buffer-get positions :f32 (* other-index 2))
+            other-y (buffer-get positions :f32 (+ (* other-index 2) 1))
+            difference-x (- x other-x)
+            difference-y (- y other-y)
+            distance-squared (+ (* difference-x difference-x)
+                                (* difference-y difference-y))
             ;; repulsion scale is ideal^2 / distance^2, which uses the
             ;; squared distance directly, so no sqrt is needed per pair
-            scale :f32 (/ ideal-squared (max (to-f32 1.0e-18) distance-squared))]
+            scale (/ ideal-squared (max 1.0e-18 distance-squared))]
         (set displacement-x (+ displacement-x (* difference-x scale)))
-        (set displacement-y (+ displacement-y (* difference-y scale)))
-        (set other-index (+ other-index 1))))
+        (set displacement-y (+ displacement-y (* difference-y scale)))))
     (buffer-set displacement-scratch :f32 (* node-index 2) displacement-x)
     (buffer-set displacement-scratch :f32 (+ (* node-index 2) 1) displacement-y)))
 
-(defproc attraction-displacement!
+(defproc- attraction-displacement!
   ;; Adds the displacement that the attraction of the dependencies of the node
   ;; at node-index causes on it to its two slots of the displacement-scratch
   ;; buffer, which must already contain the repulsion displacement.
   [positions :ptr displacement-scratch :ptr offsets :ptr indices :ptr node-index :i64 node-distance :f32]
-  (let [x :f32 (buffer-get positions :f32 (* node-index 2))
-        y :f32 (buffer-get positions :f32 (+ (* node-index 2) 1))
-        neighbour-start :i64 (buffer-get offsets :i64 node-index)
-        neighbour-end :i64 (buffer-get offsets :i64 (+ node-index 1))
-        neighbour-slot :i64 neighbour-start
-        displacement-x :f32 (buffer-get displacement-scratch :f32 (* node-index 2))
-        displacement-y :f32 (buffer-get displacement-scratch :f32 (+ (* node-index 2) 1))]
-    (while (< neighbour-slot neighbour-end)
-      (let [neighbour-index :i64 (buffer-get indices :i64 neighbour-slot)
-            neighbour-x :f32 (buffer-get positions :f32 (* neighbour-index 2))
-            neighbour-y :f32 (buffer-get positions :f32 (+ (* neighbour-index 2) 1))
-            difference-x :f32 (- x neighbour-x)
-            difference-y :f32 (- y neighbour-y)
-            distance :f32 (max (to-f32 1.0e-9)
-                               (sqrt (+ (* difference-x difference-x)
-                                        (* difference-y difference-y))))
-            scale :f32 (/ distance node-distance)]
+  (let [x (buffer-get positions :f32 (* node-index 2))
+        y (buffer-get positions :f32 (+ (* node-index 2) 1))
+        neighbour-start (buffer-get offsets :i64 node-index)
+        neighbour-end (buffer-get offsets :i64 (+ node-index 1))
+        displacement-x (buffer-get displacement-scratch :f32 (* node-index 2))
+        displacement-y (buffer-get displacement-scratch :f32 (+ (* node-index 2) 1))]
+    (for-index neighbour-slot neighbour-start neighbour-end
+      (let [neighbour-index (buffer-get indices :i64 neighbour-slot)
+            neighbour-x (buffer-get positions :f32 (* neighbour-index 2))
+            neighbour-y (buffer-get positions :f32 (+ (* neighbour-index 2) 1))
+            difference-x (- x neighbour-x)
+            difference-y (- y neighbour-y)
+            distance (max 1.0e-9
+                          (sqrt (+ (* difference-x difference-x)
+                                   (* difference-y difference-y))))
+            scale (/ distance node-distance)]
         (set displacement-x (- displacement-x (* difference-x scale)))
-        (set displacement-y (- displacement-y (* difference-y scale)))
-        (set neighbour-slot (+ neighbour-slot 1))))
+        (set displacement-y (- displacement-y (* difference-y scale)))))
     (buffer-set displacement-scratch :f32 (* node-index 2) displacement-x)
     (buffer-set displacement-scratch :f32 (+ (* node-index 2) 1) displacement-y)))
 
@@ -148,28 +166,24 @@
   ;; displacements limited to the temperature, so that the layout settles
   ;; down instead of oscillating.
   [positions :ptr displacement-scratch :ptr offsets :ptr indices :ptr node-count :i64 node-distance :f32 temperature :f32]
-  (let [node-index :i64 0]
-    (while (< node-index node-count)
-      (repulsive-displacement! positions displacement-scratch node-count node-distance node-index)
-      (attraction-displacement! positions displacement-scratch offsets indices node-index node-distance)
-      (set node-index (+ node-index 1))))
-  (let [node-index :i64 0]
-    (while (< node-index node-count)
-      (let [x :f32 (buffer-get positions :f32 (* node-index 2))
-            y :f32 (buffer-get positions :f32 (+ (* node-index 2) 1))
-            displacement-x :f32 (buffer-get displacement-scratch :f32 (* node-index 2))
-            displacement-y :f32 (buffer-get displacement-scratch :f32 (+ (* node-index 2) 1))
-            length :f32 (sqrt (+ (* displacement-x displacement-x)
-                                 (* displacement-y displacement-y)))]
-        (buffer-set positions :f32 (* node-index 2)
-                    (if (< length (to-f32 1.0e-9))
-                      x
-                      (+ x (* (/ displacement-x length) (min length temperature)))))
-        (buffer-set positions :f32 (+ (* node-index 2) 1)
-                    (if (< length (to-f32 1.0e-9))
-                      y
-                      (+ y (* (/ displacement-y length) (min length temperature)))))
-        (set node-index (+ node-index 1))))))
+  (for-index node-index 0 node-count
+    (repulsive-displacement! positions displacement-scratch node-count node-distance node-index)
+    (attraction-displacement! positions displacement-scratch offsets indices node-index node-distance))
+  (for-index node-index 0 node-count
+    (let [x (buffer-get positions :f32 (* node-index 2))
+          y (buffer-get positions :f32 (+ (* node-index 2) 1))
+          displacement-x (buffer-get displacement-scratch :f32 (* node-index 2))
+          displacement-y (buffer-get displacement-scratch :f32 (+ (* node-index 2) 1))
+          length (sqrt (+ (* displacement-x displacement-x)
+                          (* displacement-y displacement-y)))
+          ;; An if is an expression here: a zero length would divide by zero,
+          ;; and a zero scale leaves the node where it is either way. The
+          ;; literal arm alone would infer :f64, so the binding is typed.
+          scale :f32 (if (< length 1.0e-9)
+                       0.0
+                       (/ (min length temperature) length))]
+      (buffer-set positions :f32 (* node-index 2) (+ x (* displacement-x scale)))
+      (buffer-set positions :f32 (+ (* node-index 2) 1) (+ y (* displacement-y scale))))))
 
 (defproc run-simulation-native
   ;; Runs the given number of steps of the spring layout simulation in place
@@ -177,13 +191,11 @@
   ;; can find their places and cools down linearly to zero. Returns nothing;
   ;; read the positions buffer afterwards.
   [positions :ptr displacement-scratch :ptr offsets :ptr indices :ptr node-count :i64 node-distance :f32 iterations :i64]
-  (let [initial-temperature :f32 (/ (* node-distance (sqrt (to-f32 node-count))) (to-f32 2))
-        iteration :i64 0]
-    (while (< iteration iterations)
-      (let [temperature :f32 (* initial-temperature
-                                (- (to-f32 1) (/ (to-f32 iteration) (to-f32 iterations))))]
-        (step-layout-native positions displacement-scratch offsets indices node-count node-distance temperature))
-      (set iteration (+ iteration 1)))))
+  (let [initial-temperature (/ (* node-distance (sqrt (to-f32 node-count))) 2.0)]
+    (for-index iteration 0 iterations
+      (let [temperature (* initial-temperature
+                           (- 1.0 (/ (to-f32 iteration) (to-f32 iterations))))]
+        (step-layout-native positions displacement-scratch offsets indices node-count node-distance temperature)))))
 
 (defn run-simulation!
   "Runs iterations of the native spring layout simulation in place on the
@@ -295,6 +307,15 @@
       (finally
         (.close (:arena layout))))))
 
+(deftest test-single-node-does-not-move
+  (testing "a node with no displacement keeps its position"
+    (let [layout (layout-buffers [[]])]
+      (try
+        (write-positions! layout [[3.0 4.0]])
+        (is (= [[3.0 4.0]] (run-simulation! layout 10 1)))
+        (finally
+          (.close (:arena layout)))))))
+
 (def ^:private example-graph
   [{:dependent :a1 :dependency :c2}
    {:dependent :b1 :dependency :a2}
@@ -369,12 +390,22 @@
   (is (= (layout-dependency-graph-native example-graph {:node-distance 10})
          (layout-dependency-graph-native example-graph {:node-distance 10}))))
 
+(defproc- sum-indices [count :i64] :i64
+  ;; Exercises the for-index macro with a loop from zero and an empty loop.
+  (let [total 0]
+    (for-index index 0 count
+      (set total (+ total index)))
+    total))
+
+(deftest test-for-index
+  (is (= 45 (sum-indices 10)))
+  (is (= 0 (sum-indices 0))))
+
 (deftest test-native-layout-quality
   (testing "places connected vars closer to each other than unconnected vars"
     (let [positions (layout-dependency-graph-native example-graph {:node-distance 10})]
       (is (< (mean-distance positions [[:a1 :c2] [:b1 :a2] [:c1 :b2]])
              (mean-distance positions [[:a1 :a2] [:a1 :b2] [:b1 :b2]]))))))
-
 
 (comment
   (clodin.inspect/print-module-llvm-ir! *ns*)

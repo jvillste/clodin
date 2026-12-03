@@ -4,10 +4,15 @@
 ;; start with def, and without a rule here its body would be indented as a
 ;; function call's arguments instead of two columns in.
 ;;
+;; for-index is the counted loop macro of examples.clodin-spring-layout. Its
+;; block argument, the end of the range, is the fourth element, so the body of
+;; the loop is indented two columns in.
+;;
 ;; :extra-indents is merged onto the built in rules, while :indents would
 ;; replace them and lose defn, let, if and the rest.
 ;;
 ;; Consecutive blank lines are kept: the test files use two of them to
 ;; separate sections.
-{:extra-indents {macro [[:inner 0]]}
+{:extra-indents {macro [[:inner 0]]
+                 for-index [[:block 3]]}
  :remove-consecutive-blank-lines? false}
