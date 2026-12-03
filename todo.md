@@ -112,18 +112,10 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 ## Aggregate layer: removing raw pointers from the spring layout
 
 `examples.clodin-spring-layout` takes its buffers from a Clojure arena as an
-address and spells the interleaved stride and the CSR geometry at every
-access. Typed pointers `[T :*]`, `cast`, `size-of`/`align-of` and `trap` are
-implemented, so what remains is the aggregate layer, in this order. Each
-step is usable on its own.
-
-- [ ] Structs: declaration with C layout, literals, field reads and
-      `set-field`.
-
-  What removes the interleaved `2*node` / `2*node+1` positions and the
-  separate `offsets` plus `indices` pointers. Needs size and alignment to
-  recurse into fields, an LLVM struct type with a stable field order, and a
-  decision about struct values at the JVM boundary.
+address. Structs, typed pointers, `cast`, `size-of`/`align-of` and `trap` are
+implemented, so a node is one `Position` and the position stride is gone; the
+CSR geometry and the arena seam remain. In this order, each step usable on its
+own:
 
 - [ ] `to-slice`, the base-library `Slice` generic struct and checked
       `slice-get`/`slice-set`.
@@ -131,9 +123,8 @@ step is usable on its own.
   This is what replaces a `(pointer, count)` parameter pair: a slice carries
   its own length and a failed check traps. The two-argument
   `(to-slice pointer length)` is the bridge from an arena pointer; the
-  one-argument form needs fixed arrays. It is enough on its own to remove raw
-  pointers from the physics before structs exist: keep `x` and `y` in two
-  `[Slice :f32]` buffers instead of interleaving them.
+  one-argument form needs fixed arrays. The positions buffer becomes a
+  `[Slice Position]` and the CSR buffers `[Slice :i64]`.
 
 - [ ] Generic procedures and generic structs.
 
@@ -142,13 +133,21 @@ step is usable on its own.
   one specialization per binding. Until then a `slice-get`/`slice-set` macro
   over a typed pointer is a working intermediate.
 
-- [ ] Struct layout metadata for the JVM glue.
+- [ ] Variable fields and field pointers.
 
-  Export size, alignment and field offsets so Clojure can build a slice
-  header or a struct `ValueLayout`, and teach `value-layout` and
-  `function-descriptor` about struct signatures. Without it the FFI seam
-  still writes `{pointer,length}` by hand and `read-positions`/
-  `write-positions!` keep their manual strides.
+  `set-field` writes one field of a struct local, a pointer or a nested field,
+  but a struct value is read, updated and written whole when it is an element
+  of a pointer buffer. `(:field place)` as a place and an `offset-of` would
+  avoid the copy. The same form would decide how a struct field is passed to
+  slice accessors.
+
+- [ ] Struct values at the JVM glue.
+
+  A procedure may take or return a struct value natively, but no downcall
+  handle is built for such a signature and `invoke-procedure` refuses it.
+  Marshalling needs a `MemoryLayout` for a struct (size, alignment, field
+  offsets) so panama can pass and return a `MemorySegment`, and then the FFI
+  seam no longer writes `{pointer,length}` by hand.
 
 - [ ] `shape` and `interface` from clodin-example.clj, if polymorphism over
       `Slice` and `DynamicArray` is wanted.
@@ -156,10 +155,8 @@ step is usable on its own.
   Not part of design.md's core. A concrete `Slice` carries the physics loop,
   so this is a language-surface question, not a blocker.
 
-`slice-set` writes a whole element, so a `Position` is read, updated and
-written back unless general field pointers or `offset-of` land first. Fixed
-arrays, `DynamicArray`, `assert` and the `pointer` form are not needed for
-this rewrite.
+Fixed arrays, `DynamicArray`, `assert` and the `pointer` form are not needed
+for this rewrite.
 
 ## Correctness gaps
 

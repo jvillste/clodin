@@ -148,9 +148,13 @@
   handled."
   [namespace name type initial-value]
   (let [name (str name)
-        type (types/normalize-or-form type)
+        type (types/resolve-type namespace type)
         qualified (names/qualified-name namespace name)]
     (names/valid-short-name! "Global" name)
+    (when (types/struct-type? type)
+      (throw (ex-info (str "A struct global is not implemented yet; pass a"
+                           " pointer to storage allocated elsewhere")
+                      {:name qualified :type type})))
     (when-not (supported-type? type)
       (throw (ex-info (str "Unsupported global type: " type)
                       {:name qualified :type type})))

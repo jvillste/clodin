@@ -16,12 +16,15 @@
   rules) and the standalone-build tests stayed in clodin.compiler, because
   they test the storage and the build the compiler owns rather than the
   language's procedures."
+  (:refer-clojure :exclude [struct])
   (:require [clojure.java.io :as io]
             [clojure.string :as string]
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
-            [clodin.compiler :as compiler :refer [defproc defproc- extern macro]]
+            [clodin.compiler :as compiler
+             :refer [defproc defproc- extern macro struct]]
             [clodin.globals :as globals]
-            [clodin.print :as print])
+            [clodin.print :as print]
+            [clodin.types :as types])
   (:import (java.lang.foreign Arena FunctionDescriptor Linker Linker$Option
                               MemoryLayout MemorySegment SymbolLookup ValueLayout)
            (java.lang.invoke MethodHandles MethodType)))
@@ -2162,3 +2165,223 @@
              "clodin.compiler/typed-pointer-global-null")
       (swap! compiler/procedure-handles dissoc
              "clodin.compiler/typed-pointer-global-null"))))
+
+;;; ---------------------------------------------------------------------------
+;;; Structs
+;;; ---------------------------------------------------------------------------
+
+(struct Position
+        :x :f32
+        :y :f32)
+
+(struct Padded
+        :flag :boolean
+        :value :i64)
+
+(struct Inner
+        :value :i64)
+
+(struct Outer
+        :inner Inner
+        :label :i32)
+
+(struct Node
+        :value :i64
+        :next [Node :*])
+
+(defproc- make-position [x :f32 y :f32] Position
+  [Position {:x x :y y}])
+
+(defproc position-magnitude [position Position] :f32
+  (+ (* (:x position) (:x position))
+     (* (:y position) (:y position))))
+
+(defproc position-magnitude-of [x :f32 y :f32] :f32
+  (position-magnitude (make-position x y)))
+
+(defproc struct-local-sum [] :f32
+  (let [position [Position {:x 3.0 :y 4.0}]]
+    (+ (:x position) (:y position))))
+
+(defproc zeroed-position-sum [] :f32
+  (let [position Position :zeroed]
+    (+ (:x position) (:y position))))
+
+(defproc initializer-defaults-missing-fields [x :f32] :f32
+  (let [position [Position {:x x}]]
+    (+ (:x position) (:y position))))
+
+(defproc reassigned-struct-field [x :f32] :f32
+  (let [position [Position {:x x :y 0.0}]]
+    (set-field position :x (+ (:x position) 1.0))
+    (:x position)))
+
+(defproc copied-struct-is-independent [x :f32] :f32
+  (let [first-position [Position {:x x :y 0.0}]
+        second-position first-position]
+    (set-field second-position :x (+ (:x second-position) 1.0))
+    (:x first-position)))
+
+(defproc assigned-struct-value [x :f32] :f32
+  (let [position [Position {:x 0.0 :y 0.0}]
+        other [Position {:x x :y 1.0}]]
+    (set position other)
+    (+ (:x position) (:y position))))
+
+(defproc uninitialized-then-set [x :f32] :f32
+  (let [position Position :uninitialized]
+    (set-field position :x x)
+    (:x position)))
+
+(defproc set-position-field [pointer [Position :*] x :f32] :void
+  (set-field pointer :x x))
+
+(defproc read-position-field [pointer [Position :*]] :f32
+  (:x pointer))
+
+(defproc store-positions [pointer [Position :*] index :i64 x :f32 y :f32] :f32
+  (buffer-set pointer index [Position {:x x :y y}])
+  (let [position (buffer-get pointer index)]
+    (+ (:x position) (:y position))))
+
+(defproc set-nested-field [pointer [Outer :*] value :i64] :i64
+  (set-field (:inner pointer) :value value)
+  (:value (:inner pointer)))
+
+(defproc padded-size [] :i64
+  (size-of Padded))
+
+(defproc padded-alignment [] :i64
+  (align-of Padded))
+
+(defproc position-size [] :i64
+  (size-of Position))
+
+(defproc node-size [] :i64
+  (size-of Node))
+
+(defproc outer-size [] :i64
+  (size-of Outer))
+
+(deftest test-struct-layout
+  (is (= 8 (position-size)))
+  (is (= 16 (padded-size)))
+  (is (= 8 (padded-alignment)))
+  (is (= 16 (node-size)))
+  (is (= 16 (outer-size))))
+
+(deftest test-struct-values
+  (testing "a struct literal reads its fields back"
+    (is (= 7.0 (struct-local-sum))))
+  (testing "an unspecified field of a map literal is zero"
+    (is (= 2.5 (initializer-defaults-missing-fields 2.5))))
+  (testing ":zeroed starts from zero bytes"
+    (is (= 0.0 (zeroed-position-sum))))
+  (testing "set-field writes one field of a local"
+    (is (= 4.0 (reassigned-struct-field 3.0))))
+  (testing "assignment copies the struct"
+    (is (= 3.0 (copied-struct-is-independent 3.0))))
+  (testing "set copies a whole struct value"
+    (is (= 5.0 (assigned-struct-value 4.0))))
+  (testing ":uninitialized is writable before it is read"
+    (is (= 6.0 (uninitialized-then-set 6.0))))
+  (testing "a struct value crosses a native call and return"
+    (is (= 25.0 (position-magnitude-of 3.0 4.0)))))
+
+(deftest test-struct-through-pointers
+  (let [arena (Arena/ofShared)
+        positions (.allocate arena 16)]
+    (try
+      (testing "a struct field is read and written through a typed pointer"
+        (is (nil? (set-position-field positions 1.5)))
+        (is (= 1.5 (read-position-field positions))))
+      (testing "a buffer of structs is indexed by struct size"
+        (is (= 3.0 (store-positions positions 0 1.0 2.0)))
+        (is (= 7.0 (store-positions positions 1 3.0 4.0)))
+        (is (= 1.0 (read-position-field positions))))
+      (testing "a nested struct field is written through the parent pointer"
+        (is (= 42 (set-nested-field positions 42))))
+      (finally
+        (.close arena)))))
+
+(deftest test-struct-boundary
+  (testing "a struct value cannot be passed across the JVM boundary"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"struct value"
+                          (position-magnitude nil)))))
+
+(def ^:private register-struct-type!
+  "The compiler's struct registration step, so a test can submit a malformed
+  definition without eval wrapping the error in a CompilerException."
+  @#'clodin.compiler/register-struct-type!)
+
+(deftest test-struct-definition-errors
+  (testing "a struct name must start with an upper-case letter"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"upper-case"
+                          (register-struct-type! "clodin.compiler-test"
+                                                 'lower-case-name
+                                                 [:value :i64]))))
+  (testing "a struct name is unqualified"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unqualified"
+                          (register-struct-type! "clodin.compiler-test"
+                                                 'other.ns/Person
+                                                 [:value :i64]))))
+  (testing "a field name is a keyword"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must be a"
+                          (register-struct-type! "clodin.compiler-test"
+                                                 'BadField
+                                                 ["value" :i64]))))
+  (testing "a field name is unique"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"repeats a field"
+                          (register-struct-type! "clodin.compiler-test"
+                                                 'RepeatedField
+                                                 [:value :i64 :value :f32]))))
+  (testing "an unknown field type is an error"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown struct type"
+                          (register-struct-type! "clodin.compiler-test"
+                                                 'UnknownField
+                                                 [:value 'NotDefinedAnywhere])))))
+
+(deftest test-struct-redefinition
+  (let [qualified 'clodin.compiler-test/Redefined]
+    (try
+      (is (nil? (register-struct-type! "clodin.compiler-test"
+                                       'Redefined [:value :i64])))
+      (testing "the same fields are a no-op"
+        (is (nil? (register-struct-type! "clodin.compiler-test"
+                                         'Redefined [:value :i64])))
+        (is (= 8 (types/type-size qualified))))
+      (testing "a changed layout is refused"
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"different fields"
+                              (register-struct-type! "clodin.compiler-test"
+                                                     'Redefined
+                                                     [:value :i64
+                                                      :other :i64]))))
+      (finally
+        (swap! types/struct-registry dissoc qualified)))))
+
+(deftest test-struct-usage-errors
+  (testing "a struct value cannot be compared"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be compared"
+                          (compiler/define-proc! "clodin.compiler" "compare-structs"
+                            ['first-position 'second-position]
+                            ['clodin.compiler-test/Position
+                             'clodin.compiler-test/Position]
+                            '[(= first-position second-position)] nil false))))
+  (testing "a struct literal field must exist"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has no field"
+                          (compiler/define-proc! "clodin.compiler" "bad-field"
+                            [] []
+                            '[[clodin.compiler-test/Position {:z 1.0}]] nil false))))
+  (testing "a struct global is not implemented"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not implemented"
+                          (globals/register! "clodin.compiler" "struct-global"
+                                             'clodin.compiler-test/Position nil))))
+  (testing "an external function cannot take a struct value"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"pointer to a struct"
+                          (compiler/register-external!
+                           'struct-extern []
+                           'clodin.compiler-test/Position false))))
+  (testing "a procedure cannot name an unknown struct type"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown struct type"
+                          (compiler/define-proc! "clodin.compiler" "ghost-struct"
+                            ['value] ['NotDefinedAnywhere] '[1] nil false)))))

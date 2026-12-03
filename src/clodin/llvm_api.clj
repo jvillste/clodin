@@ -12,7 +12,8 @@
   Memory ownership follows the C API. Contexts, modules and builders are
   disposed explicitly. C strings and small output segments are allocated
   in an Arena supplied by the caller and live as long as that arena."
-  (:require [clojure.string :as string])
+  (:require [clodin.types :as types]
+            [clojure.string :as string])
   (:import (clodin.llvm LLVM)
            (java.lang.foreign Arena Linker Linker$Option FunctionDescriptor
                               MemoryLayout MemorySegment ValueLayout)))
@@ -41,14 +42,39 @@
 ;;; Types
 ;;; ---------------------------------------------------------------------------
 
+(declare pointer-array type-for)
+
+(defn struct-type
+  "The literal LLVM struct type for the given clodin field types. LLVM gives a
+  literal struct the same C-compatible layout the compiler computes, so
+  padding needs no special case. A self-referential field is a pointer, which
+  is opaque and needs no recursion."
+  ^MemorySegment [^MemorySegment context field-types]
+  (with-open [arena (Arena/ofConfined)]
+    (LLVM/LLVMStructTypeInContext
+     context
+     (pointer-array arena (mapv #(type-for context %) field-types))
+     (int (count field-types))
+     0)))
+
+(defn get-undef
+  "The undef value of the given clodin type, which is what :uninitialized
+  starts from."
+  ^MemorySegment [^MemorySegment context type]
+  (LLVM/LLVMGetUndef (type-for context type)))
+
 (defn type-for
   "Returns the LLVMTypeRef for a clodin type in the given context. Every
   pointer, typed or untyped, is the opaque pointer type: the pointee is a
-  compiler fact that types the accesses, not part of the generated code."
+  compiler fact that types the accesses, not part of the generated code. A
+  struct type is a literal LLVM struct of its field types."
   ^MemorySegment [^MemorySegment context type]
   (cond
     (and (vector? type) (seq type) (= :* (peek type)))
     (LLVM/LLVMPointerTypeInContext context 0)
+
+    (types/struct-type? type)
+    (struct-type context (mapv second (types/struct-fields type)))
 
     :else
     (case type
@@ -434,6 +460,31 @@
                   ^MemorySegment then-value ^MemorySegment else-value ^Arena arena]
   (LLVM/LLVMBuildSelect builder condition then-value else-value
                         (name-token builder arena "")))
+
+;;; --- aggregates -------------------------------------------------------------
+
+(defn build-insert-value
+  "Builds an insertvalue instruction, which returns the aggregate with one
+  field replaced."
+  ^MemorySegment [^MemorySegment builder ^MemorySegment aggregate
+                  ^MemorySegment element index ^Arena arena]
+  (LLVM/LLVMBuildInsertValue builder aggregate element (int index)
+                             (name-token builder arena "")))
+
+(defn build-extract-value
+  "Builds an extractvalue instruction, which reads one field of an aggregate."
+  ^MemorySegment [^MemorySegment builder ^MemorySegment aggregate
+                  index ^Arena arena]
+  (LLVM/LLVMBuildExtractValue builder aggregate (int index)
+                              (name-token builder arena "")))
+
+(defn build-struct-gep
+  "Builds a getelementptr to one field of a struct through a pointer to it.
+  The struct LLVM type is needed because LLVM pointers are opaque."
+  ^MemorySegment [^MemorySegment builder ^MemorySegment struct-llvm-type
+                  ^MemorySegment pointer index ^Arena arena]
+  (LLVM/LLVMBuildStructGEP2 builder struct-llvm-type pointer (int index)
+                            (name-token builder arena "")))
 
 ;;; --- control flow -----------------------------------------------------------
 

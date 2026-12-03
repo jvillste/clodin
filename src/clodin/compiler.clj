@@ -39,6 +39,17 @@
   spelling is only needed for an untyped :ptr. Every pointer is the same
   opaque LLVM pointer type, so a typed pointer costs no instruction.
 
+  A struct is declared with (struct Name :field type ...) and is a value type
+  with a C-compatible layout: a field starts at the next offset that satisfies
+  its alignment and the size is rounded up to the largest field alignment.
+  (:field value) reads a field of a struct value or of a typed pointer to a
+  struct, and (set-field place :field value) writes one field of a struct
+  local, a pointer or a nested field. [Name {…}], [Name :zeroed] and
+  [Name :uninitialized] build a struct value, where an unspecified field of
+  the map form is zero. A struct value does not cross the JVM downcall
+  boundary yet, so a procedure called from Clojure takes and returns pointers
+  to structs; native calls pass struct values by value.
+
   External C functions are declared with extern, for example
   (extern printf [:ptr] :i32 :varargs). The JIT resolves the symbol from the
   host process, so libc functions are available without linking anything.
@@ -191,6 +202,7 @@
             [clojure.java.shell :as shell]
             [clojure.string :as string]
             [clojure.test :refer [deftest is run-tests testing use-fixtures]])
+  (:refer-clojure :exclude [struct])
   (:import (java.lang.foreign Arena FunctionDescriptor Linker Linker$Option
                               MemoryLayout MemorySegment SymbolLookup ValueLayout)
            (java.lang.invoke MethodHandles MethodType)))
@@ -269,10 +281,17 @@
   (when-not (vector? param-types)
     (throw (ex-info "External function parameter types must be a vector"
                     {:name name :param-types param-types})))
-  (let [param-types (mapv types/normalize-or-form param-types)
+  (let [param-types (mapv #(types/resolve-type names/core-namespace %)
+                          param-types)
         return-type (when return-type
-                      (types/normalize-or-form return-type))]
+                      (types/resolve-type names/core-namespace return-type))]
     (doseq [type (concat param-types (when return-type [return-type]))]
+      (when (types/struct-type? type)
+        (throw (ex-info (str "External function " name " names the struct type "
+                             (types/type-text type)
+                             "; an external function takes a pointer to a struct,"
+                             " not a struct value")
+                        {:name name :type type})))
       (when-not (types/value-type? type)
         (throw (ex-info (str "Unsupported external function type: " (pr-str type))
                         {:name name :type type}))))
@@ -372,8 +391,14 @@
   or untyped, is an address at the JVM boundary."
   [type]
   (let [type (types/normalize-type type)]
-    (if (types/pointer? type)
-      ValueLayout/ADDRESS
+    (cond
+      (types/pointer? type) ValueLayout/ADDRESS
+      (types/struct-type? type)
+      (throw (ex-info (str "The struct value " (types/type-text type)
+                           " cannot cross the JVM boundary yet; pass a pointer"
+                           " to it")
+                      {:type type}))
+      :else
       (case type
         :boolean ValueLayout/JAVA_BOOLEAN
         :i64 ValueLayout/JAVA_LONG
@@ -409,7 +434,8 @@
   same value as :ptr: a MemorySegment, an integer address or nil."
   [type value]
   (let [type (types/normalize-type type)]
-    (if (types/pointer? type)
+    (cond
+      (types/pointer? type)
       (cond
         (instance? MemorySegment value) value
         (nil? value) (MemorySegment/ofAddress 0)
@@ -418,6 +444,14 @@
                                    (pr-str type) ", got "
                                    (some-> value class .getName))
                               {:type type :value value})))
+
+      (types/struct-type? type)
+      (throw (ex-info (str "The struct value " (types/type-text type)
+                           " cannot cross the JVM boundary yet; pass a pointer"
+                           " to it")
+                      {:type type :value value}))
+
+      :else
       (case type
         :boolean (cond
                    (instance? Boolean value) value
@@ -1076,11 +1110,11 @@
   "The element type an access reads or writes. A typed pointer carries it,
   so a written type is only needed for an untyped :ptr; when both are
   present they must agree, so a stale cast cannot silently reinterpret."
-  [element-type-form pointer-type form-name]
+  [referring-namespace element-type-form pointer-type form-name]
   (let [pointee (when (types/typed-pointer? pointer-type)
                   (types/pointee-type pointer-type))
         element-type (if element-type-form
-                       (types/normalize-type element-type-form)
+                       (types/resolve-type referring-namespace element-type-form)
                        (or pointee
                            (throw (ex-info (str form-name " needs the element type: "
                                                 (pr-str pointer-type)
@@ -1118,7 +1152,8 @@
         [state pointer-value pointer-type]
         (compile-expression state environment pointer-form)
         _ (checked-pointer-type pointer-type "load")
-        element-type (element-type-of element-type-form pointer-type "load")
+        element-type (element-type-of (:namespace state) element-type-form
+                                      pointer-type "load")
         result (llvm/build-load (:builder state)
                                 (llvm/type-for (:context state) element-type)
                                 pointer-value (:arena state) nil)]
@@ -1140,7 +1175,8 @@
           [state pointer-value pointer-type]
           (compile-expression state environment pointer-form)
           _ (checked-pointer-type pointer-type "store")
-          element-type (element-type-of element-type-form pointer-type "store")
+          element-type (element-type-of (:namespace state) element-type-form
+                                        pointer-type "store")
           [state stored-value stored-type]
           (compile-expression state environment value-form element-type)]
       (when-not (= element-type stored-type)
@@ -1301,7 +1337,7 @@
     (throw (ex-info "cast expects (cast value type)"
                     {:expression expression})))
   (let [[value-form target-form] (rest expression)
-        target-type (types/normalize-type target-form)
+        target-type (types/resolve-type (:namespace state) target-form)
         [state value source-type]
         (compile-expression state environment value-form target-type)]
     (when-not (types/value-type? target-type)
@@ -1360,7 +1396,7 @@
   (when-not (= 2 (count expression))
     (throw (ex-info (str form-name " expects one type argument")
                     {:expression expression})))
-  (let [type (types/normalize-type (second expression))]
+  (let [type (types/resolve-type (:namespace state) (second expression))]
     [state (llvm/const-int-of-type (:context state) :i64 (measure type)) :i64]))
 
 (defn- compile-trap
@@ -1378,6 +1414,231 @@
     (llvm/build-call builder function-type trap [] arena)
     (llvm/build-unreachable builder)
     [(assoc state :terminated? true :result-value nil :return-type nil) nil nil]))
+
+(defn- struct-literal-form?
+  "True for [StructName initializer], where the initializer is a field map,
+  :zeroed or :uninitialized. A typed pointer vector starts with a type, not
+  with a struct name symbol, so the two vector forms cannot be confused."
+  [form]
+  (and (vector? form)
+       (= 2 (count form))
+       (types/struct-name-form? (first form))
+       (let [initializer (second form)]
+         (or (map? initializer)
+             (= :zeroed initializer)
+             (= :uninitialized initializer)))))
+
+(defn- compile-initializer
+  "Compiles the :zeroed and :uninitialized initializer keywords. Both need an
+  expected type, because the keyword itself carries none. :zeroed is the
+  all-zero value, which is also what an unspecified struct field gets;
+  :uninitialized leaves the bytes undefined."
+  [state expression expected-type]
+  (when-not expected-type
+    (throw (ex-info (str expression " needs a type; declare the binding,"
+                         " parameter or field type, or use a struct literal")
+                    {:expression expression})))
+  (let [context (:context state)]
+    [state (if (= :zeroed expression)
+             (llvm/const-null (llvm/type-for context expected-type))
+             (llvm/get-undef context expected-type))
+     expected-type]))
+
+(defn- compile-struct-literal
+  "Compiles [StructName initializer], a struct value. The map form inserts the
+  written fields into a zeroed value, so an unspecified field is zero; a field
+  map is evaluated in declaration order. :zeroed and :uninitialized are the
+  whole-struct initializers."
+  [state environment expression]
+  (let [[struct-name initializer] expression
+        struct-type (types/resolve-type (:namespace state) struct-name)
+        llvm-type (llvm/type-for (:context state) struct-type)]
+    (cond
+      (= initializer :zeroed)
+      [state (llvm/const-null llvm-type) struct-type]
+
+      (= initializer :uninitialized)
+      [state (llvm/get-undef (:context state) struct-type) struct-type]
+
+      (map? initializer)
+      (let [fields (types/struct-fields struct-type)
+            known (set (map first fields))]
+        (doseq [field (keys initializer)]
+          (when-not (contains? known field)
+            (throw (ex-info (str "The struct " (types/type-text struct-type)
+                                 " has no field " (pr-str field))
+                            {:type struct-type :field field}))))
+        (let [[state value]
+              (reduce (fn [[state value] [index [field field-type]]]
+                        (if-let [[_ field-form] (find initializer field)]
+                          (let [[state field-value field-value-type]
+                                (compile-expression state environment field-form
+                                                    field-type)]
+                            (when-not (= field-type field-value-type)
+                              (throw (ex-info
+                                      (str "The struct field " field " is "
+                                           (pr-str field-type) ", but its value is "
+                                           (type-name field-value-type))
+                                      {:field field :type field-type
+                                       :value-type field-value-type})))
+                            [state (llvm/build-insert-value
+                                    (:builder state) value field-value index
+                                    (:arena state))])
+                          [state value]))
+                      [state (llvm/const-null llvm-type)]
+                      (map-indexed vector fields))]
+          [state value struct-type]))
+
+      :else
+      (throw (ex-info (str "A struct literal is [StructName {…}], [StructName"
+                           " :zeroed] or [StructName :uninitialized], got "
+                           (pr-str initializer))
+                      {:expression expression})))))
+
+(defn- compile-field-access
+  "Compiles (:field object), a struct field read. The object may be a struct
+  value or a typed pointer to a struct; a pointer is loaded first, so the
+  access reads the struct through the pointer."
+  [state environment expression]
+  (when-not (= 2 (count expression))
+    (throw (ex-info "A field access is (:field object)"
+                    {:expression expression})))
+  (let [[field object-form] expression
+        [state object object-type]
+        (compile-expression state environment object-form)
+        struct-type (if (types/typed-pointer? object-type)
+                      (types/pointee-type object-type)
+                      object-type)]
+    (when-not (types/struct-type? struct-type)
+      (throw (ex-info (str "Cannot read the field " (pr-str field) " of "
+                           (type-name object-type) "; it is not a struct")
+                      {:type object-type :field field})))
+    (let [value (if (types/typed-pointer? object-type)
+                  (llvm/build-load (:builder state)
+                                   (llvm/type-for (:context state) struct-type)
+                                   object (:arena state) nil)
+                  object)
+          index (types/field-index struct-type field)
+          result (llvm/build-extract-value (:builder state) value index
+                                           (:arena state))]
+      [state result (types/field-type struct-type field)])))
+
+(defn- pointer-struct-place
+  "The [state address struct-type] of a typed pointer whose pointee is a
+  struct."
+  [state pointer pointer-type form-name]
+  (let [pointee (types/pointee-type pointer-type)]
+    (if (types/struct-type? pointee)
+      [state pointer pointee]
+      (throw (ex-info (str form-name " needs a pointer to a struct, got "
+                           (pr-str pointer-type))
+                      {:type pointer-type})))))
+
+(defn- compile-struct-place
+  "The address of a struct place and its struct type. A place is a struct
+  local, a typed pointer to a struct, or a struct field of one of those. A
+  struct parameter is a value, not a place, so it has no address; pass a
+  pointer to the struct to set its fields."
+  [state environment place-form]
+  (cond
+    (symbol? place-form)
+    (if-let [local (get environment place-form)]
+      (cond
+        (and (= :local (:kind local)) (types/struct-type? (:type local)))
+        [state (:value local) (:type local)]
+
+        (= :param (:kind local))
+        (if (types/typed-pointer? (:type local))
+          (pointer-struct-place state (:value local) (:type local) "set-field")
+          (throw (ex-info (str "Cannot set a field of the struct parameter "
+                               place-form
+                               "; a parameter is a value, so pass a pointer to"
+                               " the struct instead")
+                          {:name place-form :type (:type local)})))
+
+        (types/typed-pointer? (:type local))
+        (let [pointer (llvm/build-load (:builder state)
+                                       (llvm/type-for (:context state)
+                                                      (:type local))
+                                       (:value local) (:arena state) nil)]
+          (pointer-struct-place state pointer (:type local) "set-field"))
+
+        :else
+        (throw (ex-info (str "Cannot set a field of " place-form " of type "
+                             (type-name (:type local)))
+                        {:name place-form :type (:type local)})))
+      (if-let [qualified (resolve-global-name (:namespace state) place-form)]
+        (let [global-type (globals/global-type qualified)]
+          (cond
+            (types/struct-type? global-type)
+            (throw (ex-info (str "Aggregate global storage is not implemented,"
+                                 " so the struct global " qualified
+                                 " cannot be written")
+                            {:global qualified :type global-type}))
+
+            (and (types/typed-pointer? global-type)
+                 (types/struct-type? (types/pointee-type global-type)))
+            (let [[state pointer _type] (compile-global-reference state qualified)]
+              (pointer-struct-place state pointer global-type "set-field"))
+
+            :else
+            (throw (ex-info (str "Cannot set a field of the global " place-form
+                                 ", which is neither a struct nor a pointer to"
+                                 " one")
+                            {:global qualified :type global-type}))))
+        (throw (ex-info (str "Cannot set a field of " place-form
+                             "; it is not a local, a parameter or a global")
+                        {:name place-form}))))
+
+    (and (seq? place-form) (keyword? (first place-form)))
+    (let [[field parent-form] place-form]
+      (when-not (= 2 (count place-form))
+        (throw (ex-info "A field place is (:field place)"
+                        {:expression place-form})))
+      (let [[state parent-address parent-type]
+            (compile-struct-place state environment parent-form)
+            index (types/field-index parent-type field)]
+        [state (llvm/build-struct-gep
+                (:builder state)
+                (llvm/type-for (:context state) parent-type)
+                parent-address index (:arena state))
+         (types/field-type parent-type field)]))
+
+    :else
+    (let [[state value value-type]
+          (compile-expression state environment place-form)]
+      (pointer-struct-place state value value-type "set-field"))))
+
+(defn- compile-set-field
+  "Compiles (set-field place :field value). The place is a struct local, a
+  typed pointer to a struct or a struct field of one; the write goes through
+  the field address, so only that field is stored."
+  [state environment expression]
+  (when-not (= 4 (count expression))
+    (throw (ex-info "set-field expects (set-field place :field value)"
+                    {:expression expression})))
+  (let [[place-form field value-form] (rest expression)]
+    (when-not (keyword? field)
+      (throw (ex-info (str "set-field expects a keyword field, got "
+                           (pr-str field))
+                      {:expression expression :field field})))
+    (let [[state place-address struct-type]
+          (compile-struct-place state environment place-form)
+          index (types/field-index struct-type field)
+          field-address (llvm/build-struct-gep
+                         (:builder state)
+                         (llvm/type-for (:context state) struct-type)
+                         place-address index (:arena state))
+          field-type (types/field-type struct-type field)
+          [state value value-type]
+          (compile-expression state environment value-form field-type)]
+      (when-not (= field-type value-type)
+        (throw (ex-info (str "Cannot set the field " field " of type "
+                             (pr-str field-type) " to " (type-name value-type))
+                        {:field field :type field-type
+                         :value-type value-type})))
+      (llvm/build-store (:builder state) value field-address)
+      [state nil nil])))
 
 (defn- type-name
   "A readable name for a clodin type. nil means the form produced no value."
@@ -1405,35 +1666,48 @@
   type it is given, so a mismatch does not fail at build time, it silently
   reinterprets values; this checks everything the written form can be checked
   against."
-  [param-type-forms return-type-form]
-  (when-not (vector? param-type-forms)
-    (throw (ex-info "pointer-call expects a literal vector of parameter types"
-                    {:param-types param-type-forms})))
-  (let [normalize (fn [type-form kind]
-                    (try
-                      (types/normalize-type type-form)
-                      (catch clojure.lang.ExceptionInfo _error
-                        (throw (ex-info (str "pointer-call " kind
-                                             " is a value type or :void, got "
-                                             (pr-str type-form))
-                                        {kind type-form})))))]
-    (let [param-types (mapv #(normalize % "parameter types are")
-                            param-type-forms)]
-      (doseq [param-type param-types]
-        (when-not (types/value-type? param-type)
-          (throw (ex-info (str "pointer-call parameter types are value types, got "
-                               (pr-str param-type))
-                          {:param-type param-type}))))
-      (let [void-return? (or (nil? return-type-form)
-                             (= :void return-type-form))
-            return-type (when-not void-return?
-                          (normalize return-type-form "return type is"))]
-        (when-not (or void-return? (types/value-type? return-type))
-          (throw (ex-info (str "pointer-call return type is a value type or :void, got "
-                               (pr-str return-type-form))
-                          {:return-type return-type-form})))
-        {:param-types param-types
-         :return-type (when-not void-return? return-type)}))))
+  ([param-type-forms return-type-form]
+   (pointer-call-signature names/core-namespace param-type-forms
+                           return-type-form))
+  ([referring-namespace param-type-forms return-type-form]
+   (when-not (vector? param-type-forms)
+     (throw (ex-info "pointer-call expects a literal vector of parameter types"
+                     {:param-types param-type-forms})))
+   (let [resolve (fn [type-form kind]
+                   (try
+                     (types/resolve-type referring-namespace type-form)
+                     (catch clojure.lang.ExceptionInfo _error
+                       (throw (ex-info (str "pointer-call " kind
+                                            " is a value type or :void, got "
+                                            (pr-str type-form))
+                                       {kind type-form})))))]
+     (let [param-types (mapv #(resolve % "parameter types are")
+                             param-type-forms)]
+       (doseq [param-type param-types]
+         (when (types/struct-type? param-type)
+           (throw (ex-info (str "pointer-call cannot pass the struct value "
+                                (types/type-text param-type)
+                                "; pass a pointer to it")
+                           {:param-type param-type})))
+         (when-not (types/value-type? param-type)
+           (throw (ex-info (str "pointer-call parameter types are value types, got "
+                                (pr-str param-type))
+                           {:param-type param-type}))))
+       (let [void-return? (or (nil? return-type-form)
+                              (= :void return-type-form))
+             return-type (when-not void-return?
+                           (resolve return-type-form "return type is"))]
+         (when-not (or void-return? (types/value-type? return-type))
+           (throw (ex-info (str "pointer-call return type is a value type or :void, got "
+                                (pr-str return-type-form))
+                           {:return-type return-type-form})))
+         (when (types/struct-type? return-type)
+           (throw (ex-info (str "pointer-call cannot return the struct value "
+                                (types/type-text return-type)
+                                "; return a pointer to it")
+                           {:return-type return-type-form})))
+         {:param-types param-types
+          :return-type (when-not void-return? return-type)})))))
 
 (deftest test-pointer-call-signature
   (is (= {:param-types [:ptr :i64] :return-type :i32}
@@ -1465,7 +1739,8 @@
   (let [[pointer-form param-type-forms return-type-form & argument-forms]
         (rest expression)
         {:keys [param-types return-type]}
-        (pointer-call-signature param-type-forms return-type-form)
+        (pointer-call-signature (:namespace state) param-type-forms
+                                return-type-form)
         [state pointer-value pointer-type]
         (compile-expression state environment pointer-form)]
     (when-not (types/pointer? pointer-type)
@@ -1597,6 +1872,10 @@
   (let [[state values types]
         (compile-unified-operands state environment operand-forms expected-type)
         pointer-types (filter types/pointer? types)]
+    (when (some types/struct-type? types)
+      (throw (ex-info (str "Struct values cannot be compared; compare a field"
+                           " or the pointer that holds the struct")
+                      {:operator operator :types types})))
     (if (seq pointer-types)
       (do
         (when-not (= 2 (count pointer-types))
@@ -1764,7 +2043,8 @@
   type in a position that could otherwise hold a value."
   [form]
   (or (keyword? form)
-      (and (vector? form) (seq form) (= :* (peek form)))))
+      (and (vector? form) (seq form) (= :* (peek form)))
+      (types/struct-name-form? form)))
 
 (defn- validate-ssa-type
   "Checks that type is a value type an SSA value may have."
@@ -1785,7 +2065,8 @@
           (= 3 (count expression))
           [(second expression) nil (nth expression 2)]
           (= 4 (count expression))
-          [(second expression) (types/normalize-type (nth expression 2))
+          [(second expression) (types/resolve-type (:namespace state)
+                                                   (nth expression 2))
            (nth expression 3)]
           :else
           (throw (ex-info "ssa expects (ssa name value) or (ssa name type value)"
@@ -1825,7 +2106,7 @@
   (let [[explicit-type join-label clause-forms]
         (if (and (>= (count expression) 3)
                  (type-form? (second expression)))
-          [(types/normalize-type (second expression))
+          [(types/resolve-type (:namespace state) (second expression))
            (nth expression 2) (drop 3 expression)]
           [nil (second expression) (drop 2 expression)])]
     (when-not (symbol? join-label)
@@ -1931,10 +2212,21 @@
                             :boolean]
      (string? expression) (compile-string-literal state expression)
      (symbol? expression) (compile-local-reference state environment expression)
+     (#{:zeroed :uninitialized} expression)
+     (compile-initializer state expression expected-type)
+     (vector? expression)
+     (if (struct-literal-form? expression)
+       (compile-struct-literal state environment expression)
+       (throw (ex-info (str "A vector is not an expression; a struct literal"
+                            " is [StructName {…}]")
+                       {:expression expression})))
      (seq? expression)
      (let [operator (first expression)
            {:keys [context module builder arena] :as state} state]
        (cond
+         (keyword? operator)
+         (compile-field-access state environment expression)
+
          (#{'+ '- '* '/} operator)
          (compile-arithmetic state environment operator (rest expression)
                              expected-type)
@@ -1959,6 +2251,7 @@
          (= operator 'trap) (compile-trap state environment expression)
          (= operator 'let) (compile-let state environment expression true)
          (= operator 'set) (compile-set state environment expression)
+         (= operator 'set-field) (compile-set-field state environment expression)
          (= operator 'do) (compile-do state environment expression true expected-type)
          (= operator 'label) (compile-label state environment expression)
          (= operator 'goto) (compile-goto state environment expression)
@@ -2037,7 +2330,7 @@
   with one of these names is reachable only by its qualified name."
   '#{+ - * / < <= > >= = do label goto branch let set load store
      pointer-add to-pointer to-float to-f32 to-i32 to-i64 stack-allocate
-     pointer-call ssa phi cast size-of align-of trap})
+     pointer-call ssa phi cast size-of align-of set-field trap})
 
 (def ^:private form-type-rules
   "How form-type types a compiler form whose result type is fixed or comes
@@ -2073,6 +2366,7 @@
     goto nil
     branch nil
     ssa nil
+    set-field nil
     trap nil})
 
 (def ^:private form-type-specials
@@ -2093,98 +2387,118 @@
   of a procedure body, and codegen has to produce a value of the type it
   returns.
 
-  An if is typed from both arms, because the branch produces a value only
-  when they agree. Neither arm is known to diverge here, so an early return
-  would have to tell form-type which arms terminate."
+  A struct type name resolves to its canonical symbol and a struct literal to
+  the struct it names. An if is typed from both arms, because the branch
+  produces a value only when they agree. Neither arm is known to diverge
+  here, so an early return would have to tell form-type which arms
+  terminate."
   [environment form]
-  (cond
-    (integer? form) :i64
-    (float? form) :f64
-    (boolean? form) :boolean
-    (string? form) :ptr
-    (symbol? form) (or (:type (get environment form))
-                       (some-> (resolve-global-name (get environment ::namespace)
-                                                    form)
-                               globals/global-type))
-    (seq? form)
-    (let [operator (first form)]
-      (when (symbol? operator)
-        (when (and (contains? compiler-forms operator)
-                   (not (or (contains? form-type-rules operator)
-                            (contains? form-type-specials operator))))
-          (throw (ex-info (str "No type rule for the compiler form " operator)
-                          {:operator operator :form form})))
+  (let [referring-namespace (get environment ::namespace)]
+    (cond
+      (integer? form) :i64
+      (float? form) :f64
+      (boolean? form) :boolean
+      (string? form) :ptr
+      (symbol? form) (or (:type (get environment form))
+                         (some-> (resolve-global-name referring-namespace form)
+                                 globals/global-type)
+                         (when (types/struct-name-form? form)
+                           (types/resolve-type referring-namespace form)))
+      (vector? form) (when (struct-literal-form? form)
+                       (types/resolve-type referring-namespace (first form)))
+      (seq? form)
+      (let [operator (first form)]
         (cond
-          (contains? form-type-rules operator)
-          (let [rule (get form-type-rules operator)]
-            (if (= :operand rule)
-              ;; A literal operand has no type of its own, so the first
-              ;; operand that is not a literal decides, which is the same
-              ;; choice compile-unified-operands makes.
-              (or (some (fn [operand-form]
-                          (when-not (adaptable-literal? operand-form)
-                            (form-type environment operand-form)))
-                        (rest form))
-                  (form-type environment (second form)))
-              rule))
+          (keyword? operator)
+          (let [object-type (form-type environment (second form))
+                struct-type (if (types/typed-pointer? object-type)
+                              (types/pointee-type object-type)
+                              object-type)]
+            (when (types/struct-type? struct-type)
+              (types/field-type struct-type operator)))
 
-          (= operator 'do)
-          (when (seq (rest form))
-            (body-form-type environment (rest form)))
-
-          (= operator 'phi)
-          (let [explicit-type (when (type-form? (second form))
-                                (types/normalize-type (second form)))
-                clauses (if explicit-type
-                          (drop 3 form)
-                          (drop 2 form))]
-            (or explicit-type
-                (some (fn [clause]
-                        (when (and (vector? clause)
-                                   (= 2 (count clause)))
-                          (let [value-name (second clause)]
-                            (when (symbol? value-name)
-                              (:type (get environment value-name))))))
-                      clauses)))
-
-          (= operator 'load)
-          (let [arguments (rest form)]
-            (case (count arguments)
-              1 (let [pointer-type (form-type environment (first arguments))]
-                  (when (types/typed-pointer? pointer-type)
-                    (types/pointee-type pointer-type)))
-              2 (types/normalize-type (first arguments))
-              nil))
-
-          (= operator 'cast)
-          (when (= 3 (count form))
-            (types/normalize-type (nth form 2)))
-
-          (= operator 'let)
-          (let [[_ bindings & inner-body] form
-                environment (reduce (fn [environment [name declared-type _]]
-                                      (assoc environment name
-                                             {:type (types/normalize-type
-                                                     declared-type)}))
-                                    environment
-                                    (partition 3 bindings))]
-            (body-form-type environment inner-body))
-
-          (= operator 'pointer-call)
-          (when (>= (count form) 4)
-            (:return-type (pointer-call-signature (nth form 2) (nth form 3))))
+          (not (symbol? operator)) nil
 
           :else
-          (let [referring-namespace (get environment ::namespace)
-                qualified (names/resolve-name
-                           referring-namespace operator
-                           #(seq (procedure-overloads %)))
-                external (get @external-registry (str operator))]
-            (if qualified
-              (:return-type (resolve-overload-for-forms
-                             environment qualified (rest form)))
-              (:return-type external))))))
-    :else nil))
+          (do
+            (when (and (contains? compiler-forms operator)
+                       (not (or (contains? form-type-rules operator)
+                                (contains? form-type-specials operator))))
+              (throw (ex-info (str "No type rule for the compiler form " operator)
+                              {:operator operator :form form})))
+            (cond
+              (contains? form-type-rules operator)
+              (let [rule (get form-type-rules operator)]
+                (if (= :operand rule)
+                  ;; A literal operand has no type of its own, so the first
+                  ;; operand that is not a literal decides, which is the same
+                  ;; choice compile-unified-operands makes.
+                  (or (some (fn [operand-form]
+                              (when-not (adaptable-literal? operand-form)
+                                (form-type environment operand-form)))
+                            (rest form))
+                      (form-type environment (second form)))
+                  rule))
+
+              (= operator 'do)
+              (when (seq (rest form))
+                (body-form-type environment (rest form)))
+
+              (= operator 'phi)
+              (let [explicit-type (when (type-form? (second form))
+                                    (types/resolve-type referring-namespace
+                                                        (second form)))
+                    clauses (if explicit-type
+                              (drop 3 form)
+                              (drop 2 form))]
+                (or explicit-type
+                    (some (fn [clause]
+                            (when (and (vector? clause)
+                                       (= 2 (count clause)))
+                              (let [value-name (second clause)]
+                                (when (symbol? value-name)
+                                  (:type (get environment value-name))))))
+                          clauses)))
+
+              (= operator 'load)
+              (let [arguments (rest form)]
+                (case (count arguments)
+                  1 (let [pointer-type (form-type environment (first arguments))]
+                      (when (types/typed-pointer? pointer-type)
+                        (types/pointee-type pointer-type)))
+                  2 (types/resolve-type referring-namespace (first arguments))
+                  nil))
+
+              (= operator 'cast)
+              (when (= 3 (count form))
+                (types/resolve-type referring-namespace (nth form 2)))
+
+              (= operator 'let)
+              (let [[_ bindings & inner-body] form
+                    environment (reduce (fn [environment [name declared-type _]]
+                                          (assoc environment name
+                                                 {:type (types/resolve-type
+                                                         referring-namespace
+                                                         declared-type)}))
+                                        environment
+                                        (partition 3 bindings))]
+                (body-form-type environment inner-body))
+
+              (= operator 'pointer-call)
+              (when (>= (count form) 4)
+                (:return-type (pointer-call-signature
+                               referring-namespace (nth form 2) (nth form 3))))
+
+              :else
+              (let [qualified (names/resolve-name
+                               referring-namespace operator
+                               #(seq (procedure-overloads %)))
+                    external (get @external-registry (str operator))]
+                (if qualified
+                  (:return-type (resolve-overload-for-forms
+                                 environment qualified (rest form)))
+                  (:return-type external)))))))
+      :else nil)))
 
 (defn- body-form-type
   "The type of the last form in a body, with ssa names added to the
@@ -2197,7 +2511,8 @@
         (if (and (seq? form) (= 'ssa (first form)))
           (let [name (second form)
                 explicit-type (when (= 4 (count form))
-                                (types/normalize-type (nth form 2)))
+                                (types/resolve-type
+                                 (get environment ::namespace) (nth form 2)))
                 value-index (if explicit-type 3 2)
                 value-form (nth form value-index nil)
                 type (or explicit-type
@@ -2491,7 +2806,7 @@
                          [result binding-environment]
                          (let [binding-name (nth bindings index)
                                annotated? (and (< (inc index) (count bindings))
-                                               (keyword? (nth bindings (inc index))))
+                                               (type-form? (nth bindings (inc index))))
                                value-index (if annotated? (+ index 2) (inc index))]
                            (when (>= value-index (count bindings))
                              (throw (ex-info (str "let binding " binding-name
@@ -2634,9 +2949,10 @@
 
 (defn- binding-groups
   "Splits a let binding vector into [name annotated-type value-form] triples,
-  with a nil annotated-type for a binding written without a type. A keyword in
-  the second slot is the declared type, because clodin types are the only
-  keywords a binding can hold, so any other second element is the value form."
+  with a nil annotated-type for a binding written without a type. A type form
+  in the second slot is the declared type: a scalar keyword, a pointer vector
+  or an upper-case struct name. Any other second element is the value form,
+  so [copy original] stays an untyped binding."
   [bindings]
   (when-not (vector? bindings)
     (throw (ex-info "let expects a vector of bindings" {:bindings bindings})))
@@ -2645,7 +2961,7 @@
       groups
       (let [name (nth bindings index)
             annotated? (and (< (inc index) (count bindings))
-                            (keyword? (nth bindings (inc index))))
+                            (type-form? (nth bindings (inc index))))
             value-index (if annotated? (+ index 2) (inc index))]
         (when-not (symbol? name)
           (throw (ex-info (str "let binding name must be a symbol, got "
@@ -2667,6 +2983,9 @@
   (testing "typed and untyped bindings mix"
     (is (= '[[a :i64 1] [b nil 2.0] [c :ptr (stack-allocate 8 8)]]
            (binding-groups '[a :i64 1 b 2.0 c :ptr (stack-allocate 8 8)]))))
+  (testing "a typed pointer is a declared type"
+    (is (= '[[pointer [:i64 :*] source]]
+           (binding-groups '[pointer [:i64 :*] source]))))
   (testing "a keyword inside the value form is not a type"
     (is (= '[[value nil (load :i64 pointer)]]
            (binding-groups '[value (load :i64 pointer)]))))
@@ -2694,7 +3013,8 @@
     (if-let [[name annotated-type value-form] (first groups)]
       (let [value-form (elaborate-form environment value-form)
             type (if annotated-type
-                   (types/normalize-type annotated-type)
+                   (types/resolve-type (get environment ::namespace)
+                                       annotated-type)
                    (form-type environment value-form))]
         (when-not type
           (throw (ex-info (str "Cannot infer the type of the let binding " name
@@ -3226,13 +3546,15 @@
       (let [stub (install-stub! stub-symbol (:param-types entry) (:return-type entry))]
         (swap! installed-stubs assoc stub-symbol
                (merge stub {:procedure name :signature signature}))))
-    (when (not= stub-symbol (:stub-symbol (get @procedure-handles name)))
-      (let [stub (get @installed-stubs stub-symbol)]
-        (swap! procedure-handles assoc name
-               {:stub-symbol stub-symbol
-                :handle (downcall-handle (:thunk-address stub)
-                                         (:return-type entry)
-                                         (:param-types entry))})))
+    (if (types/boundary-signature? (:param-types entry) (:return-type entry))
+      (when (not= stub-symbol (:stub-symbol (get @procedure-handles name)))
+        (let [stub (get @installed-stubs stub-symbol)]
+          (swap! procedure-handles assoc name
+                 {:stub-symbol stub-symbol
+                  :handle (downcall-handle (:thunk-address stub)
+                                           (:return-type entry)
+                                           (:param-types entry))})))
+      (swap! procedure-handles dissoc name))
     entry))
 
 (defn- inference-environment
@@ -3600,10 +3922,10 @@
   [namespace name param-names param-types body-forms explicit-return-type
    static? & [private?]]
   (define-proc-1! namespace name param-names
-    (mapv types/normalize-or-form param-types)
+    (mapv #(types/resolve-type namespace %) param-types)
     body-forms
     (when explicit-return-type
-      (types/normalize-or-form explicit-return-type))
+      (types/resolve-type namespace explicit-return-type))
     static? (boolean private?)))
 
 (defn reset-module!
@@ -3696,16 +4018,17 @@
   their public names, so the handle points straight at the body."
   [jit arena]
   (into {}
-        (map (fn [[name {:keys [param-types return-type body-symbol]}]]
-               (let [address (llvm/lookup-address jit
-                                                  (llvm/c-string arena body-symbol)
-                                                  arena)]
-                 (when-not address
-                   (throw (ex-info (str "JIT has no symbol " body-symbol
-                                        " for procedure " name)
-                                   {:procedure name :symbol body-symbol})))
-                 [name {:stub-symbol nil
-                        :handle (downcall-handle address return-type param-types)}])))
+        (keep (fn [[name {:keys [param-types return-type body-symbol]}]]
+                (when (types/boundary-signature? param-types return-type)
+                  (let [address (llvm/lookup-address
+                                 jit (llvm/c-string arena body-symbol) arena)]
+                    (when-not address
+                      (throw (ex-info (str "JIT has no symbol " body-symbol
+                                           " for procedure " name)
+                                      {:procedure name :symbol body-symbol})))
+                    [name {:stub-symbol nil
+                           :handle (downcall-handle address return-type
+                                                    param-types)}]))))
         @procedure-registry))
 
 (defn- recompile-module!
@@ -3870,6 +4193,15 @@
                              (throw (ex-info (str "Unknown clodin procedure: "
                                                   procedure-name)
                                              {:procedure procedure-name})))]
+    (when-not (types/boundary-signature? (:param-types procedure)
+                                         (:return-type procedure))
+      (throw (ex-info (str "Procedure " name " has a struct value in its"
+                           " signature; a struct value cannot cross the JVM"
+                           " boundary yet, so pass a pointer to the struct or"
+                           " call the procedure from native code")
+                      {:procedure name
+                       :param-types (:param-types procedure)
+                       :return-type (:return-type procedure)})))
     (compile-module!)
     (let [handle-entry (get @procedure-handles name)
           handle (:handle handle-entry)]
@@ -4274,6 +4606,84 @@
       `(do
          (clojure.core/defmacro ~name ~params ~@body)
          (register-macro! ~namespace ~(str name))))))
+
+(defn- register-struct-type!
+  "Registers a struct declared with the struct form. The name must be an
+  unqualified upper-case symbol; the fields are keyword, type pairs in layout
+  order, and their types resolve in the declaring namespace."
+  [defining-namespace name field-forms]
+  (when-not (symbol? name)
+    (throw (ex-info "Struct name must be a symbol" {:name name})))
+  (when (namespace name)
+    (throw (ex-info (str "A struct name is unqualified; it is defined in "
+                         defining-namespace)
+                    {:name name :namespace defining-namespace})))
+  (when-not (types/struct-name-form? name)
+    (throw (ex-info (str "A struct name must start with an upper-case letter,"
+                         " got " name)
+                    {:name name})))
+  (when (odd? (count field-forms))
+    (throw (ex-info "Struct fields must come in keyword, type pairs"
+                    {:name name :fields (vec field-forms)})))
+  (let [short-name (str name)
+        qualified-name (names/qualified-name defining-namespace short-name)
+        qualified (symbol defining-namespace short-name)]
+    (names/valid-short-name! "Struct" short-name)
+    (locking compile-lock
+      (when (seq (procedure-entries-for-name qualified-name))
+        (throw (ex-info (str "Struct " qualified-name
+                             " conflicts with a procedure of the same name")
+                        {:struct qualified})))
+      (when (get @macro-registry qualified-name)
+        (throw (ex-info (str "Struct " qualified-name
+                             " conflicts with a macro of the same name")
+                        {:struct qualified})))
+      (when (globals/entry qualified-name)
+        (throw (ex-info (str "Struct " qualified-name
+                             " conflicts with a global of the same name")
+                        {:struct qualified})))
+      (types/begin-struct! qualified)
+      (try
+        (let [fields (mapv (fn [[field type-form]]
+                             (when-not (keyword? field)
+                               (throw (ex-info
+                                       (str "A struct field name must be a"
+                                            " keyword, got " (pr-str field))
+                                       {:struct qualified :field field})))
+                             [field (types/resolve-type defining-namespace type-form)])
+                           (partition 2 field-forms))
+              field-names (mapv first fields)]
+          (when-not (= (count field-names) (count (distinct field-names)))
+            (throw (ex-info (str "Struct " qualified " repeats a field name")
+                            {:struct qualified :fields field-names})))
+          (types/register-struct! qualified fields))
+        (catch Throwable error
+          (types/abandon-struct! qualified)
+          (throw error))))
+    nil))
+
+(defmacro struct
+  "Declares a struct type with a C-compatible layout.
+
+  (struct Person
+    :name :ptr
+    :age :i32)
+
+  Fields are keyword, type pairs in layout order; each field starts at the
+  next offset that satisfies its alignment and the size is rounded up to the
+  largest field alignment. A struct is a value type: assigning it, passing it
+  or returning it copies the bytes, and a typed pointer to a struct is how a
+  caller observes a mutation. A struct may refer to itself through a pointer.
+
+  The type is named by the upper-case symbol in every type position; an
+  unqualified name resolves to the defining namespace first and clodin.core
+  second, like a procedure. A struct value does not cross the JVM downcall
+  boundary yet, so a procedure called from Clojure takes and returns pointers
+  to structs. A redefinition with the same fields is a no-op; changing a
+  layout is refused because already emitted bodies keep the old one."
+  [name & field-forms]
+  (register-struct-type! (str *ns*) name field-forms)
+  nil)
 
 (defn- defproc-form
   "Parses a defproc form, defines the procedure through define-proc! and
