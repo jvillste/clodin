@@ -14,13 +14,12 @@
   the compiler provides, and later ones build on the procedures above them.
   The math procedures at the bottom call LLVM intrinsics through ordinary
   extern declarations. An intrinsic is just an external function whose name
-  starts with llvm. A procedure that prints must come after the core
-  procedures the print runtime calls, because compiling the first print
-  loads clodin.runtime."
+  starts with llvm. The print runtime at the end is written in clodin too:
+  only the final write crosses into the JVM."
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
   (:refer-clojure :exclude [not min max while])
   (:require [clodin.compiler :as compiler
-             :refer [defproc extern macro]]
+             :refer [defproc defvar extern macro]]
             [clodin.names :as names]))
 
 (defproc not [value :boolean]
@@ -220,3 +219,107 @@
            (goto ~loop-label))
          (goto ~end-label))
        (label ~end-label))))
+
+;;; ---------------------------------------------------------------------------
+;;; Print runtime
+;;;
+;;; print and println are macros over the procedures here: each operand is
+;;; formatted by the procedure for its type, so the formatting is clodin code
+;;; and only the final write crosses into the JVM.
+;;;
+;;; write-to-out calls the clodin-write global, which the compiler points at a
+;;; JVM upcall stub after every build, so the upcall runs on the thread that
+;;; entered the native procedure and sees that thread's *out*. An offline build
+;;; leaves the pointer null and write-to-out falls back to write(1, ...), which
+;;; is what a standalone binary wants. clodin.print holds the JVM half.
+;;; ---------------------------------------------------------------------------
+
+(extern snprintf [:ptr :i64 :ptr] :i32 :varargs)
+(extern strlen [:ptr] :i64)
+(extern write [:i32 :ptr :i64] :i64)
+
+(defvar clodin-write :ptr nil)
+
+(defproc write-to-out [data :ptr length :i64] :void
+  (if (is-null clodin-write)
+    ;; 1 is the file descriptor for stdout, and the literal adapts to the
+    ;; :i32 parameter that write declares.
+    (write 1 data length)
+    (pointer-call clodin-write [:ptr :i64] :void data length)))
+
+(defproc print-bytes [data :ptr length :i64] :void
+  (write-to-out data length))
+
+(defproc print-newline [] :void
+  (print-bytes "\n" 1))
+
+;; snprintf returns the length it would have written, so a truncated format
+;; would make the write read past the scratch block. Clamping keeps the read
+;; inside the 32 bytes that were reserved.
+(defproc print-i64 [value :i64] :void
+  (let [scratch :ptr (stack-allocate 32 16)
+        length :i32 (snprintf scratch 32 "%ld" value)]
+    (print-bytes scratch (min-i64 (to-i64 length) 32))))
+
+(defproc print-i32 [value :i32] :void
+  (let [scratch :ptr (stack-allocate 32 16)
+        length :i32 (snprintf scratch 32 "%d" value)]
+    (print-bytes scratch (min-i64 (to-i64 length) 32))))
+
+(defproc print-f64 [value :f64] :void
+  (let [scratch :ptr (stack-allocate 32 16)
+        length :i32 (snprintf scratch 32 "%g" value)]
+    (print-bytes scratch (min-i64 (to-i64 length) 32))))
+
+(defproc print-f32 [value :f32] :void
+  (print-f64 (to-float value)))
+
+;; The lengths are the byte counts of "true" and "false". There is no way to
+;; ask a string literal for its length yet, and strlen after a strlen would
+;; only repeat the compiler's work.
+(defproc print-bool [value :boolean] :void
+  (if value
+    (print-bytes "true" 4)
+    (print-bytes "false" 5)))
+
+(defproc print-cstr [value :ptr] :void
+  (when (= false (is-null value))
+    (print-bytes value (strlen value))))
+
+;; The procedure that formats one operand, by its clodin type.
+(def ^:private print-procedures
+  {:i64 'print-i64
+   :i32 'print-i32
+   :f64 'print-f64
+   :f32 'print-f32
+   :boolean 'print-bool
+   :ptr 'print-cstr})
+
+(defn- print-call-form
+  "The form that prints one operand. A string literal goes to print-bytes with
+  the byte length computed here, because only the compiler knows it; anything
+  else goes to the procedure for its type."
+  [environment operand]
+  (let [call (fn [procedure & arguments]
+               (apply list (symbol names/core-namespace (name procedure))
+                      arguments))]
+    (if (string? operand)
+      (call 'print-bytes operand
+            (alength (.getBytes ^String operand
+                                java.nio.charset.StandardCharsets/UTF_8)))
+      (let [type (compiler/macro-form-type environment operand)]
+        (if-let [procedure (get print-procedures type)]
+          (call procedure operand)
+          (throw (ex-info (str "Cannot print a value of type "
+                               (or type "no value"))
+                          {:type type :operand operand})))))))
+
+;; print and println are variadic and lower each operand by its type, so they
+;; cannot be procedures. They produce no value, and the last form of the do is
+;; a call, so an expansion in value position still has no value.
+(macro ^:no-clojure-wrapper print [& operands]
+  `(do ~@(map #(print-call-form &env %) operands)))
+
+(macro ^:no-clojure-wrapper println [& operands]
+  `(do ~@(map #(print-call-form &env %) operands)
+       (~(symbol names/core-namespace "print-newline"))))

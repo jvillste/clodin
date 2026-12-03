@@ -798,12 +798,12 @@ to-c-string
 sqrt abs min max
 ```
 
-`print` and `println` are compiler forms because they are variadic and lower
-each operand according to its type. They write to the host output stream:
-Clojure's `*out*` when called from the JVM, and standard output in a standalone
-build. They concatenate operands without separators and produce `:void`. Strings
-are written as text; numbers and booleans are formatted. Printing structs and
-arrays is future work.
+`print` and `println` are macros in the base library because they are variadic
+and lower each operand according to its type. They write to the host output
+stream: Clojure's `*out*` when called from the JVM, and standard output in a
+standalone build. They concatenate operands without separators and produce
+`:void`. Strings are written as text; numbers and booleans are formatted.
+Printing structs and arrays is future work.
 
 Base data structures are not part of this document. `DynamicArray` above is
 only an example of a generic struct declaration; its operations, allocation and

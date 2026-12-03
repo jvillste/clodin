@@ -72,10 +72,10 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 - Names are qualified: `namespace/name` in the registry, `namespace.name` for
   the native symbol. Only the referring namespace and `clodin.core` are visible
   unqualified. There is no `require`, `refer` or alias form.
-- `clodin.core` holds procedures written in clodin itself, not compiler forms,
-  and they are visible unqualified everywhere. `print` and `println` stay
-  compiler forms because they are variadic and lowered per operand type, so
-  they cannot live in a namespace.
+- `clodin.core` holds procedures and derived forms written in clodin itself,
+  not compiler forms, and they are visible unqualified everywhere. `print` and
+  `println` are macros there, not procedures, because they are variadic and
+  lowered per operand type.
 - Globals are always accessed atomically. A non-atomic variant is a separate
   item below, not a default.
 - Offline builds export plain symbols, so short names must be unique across one

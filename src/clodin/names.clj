@@ -25,7 +25,7 @@
 
 (defn qualified-name
   "The registry key for name defined in namespace, for example
-  \"clodin.runtime/print-i64\"."
+  \"clodin.core/print-i64\"."
   [namespace name]
   (str namespace "/" name))
 
@@ -51,7 +51,7 @@
   "The native LLVM symbol for name defined in namespace.
 
   :qualified joins the namespace and the name with a dot, for example
-  \"clodin.runtime.print-i64\", which a JIT build needs so two namespaces can
+  \"clodin.core.print-i64\", which a JIT build needs so two namespaces can
   define the same short name. :plain drops the namespace, which an offline
   build uses because the system linker exports the plain names and the entry
   point has to be exactly main.
@@ -66,11 +66,11 @@
     (throw (ex-info (str "Unknown symbol style: " style) {:style style}))))
 
 (deftest test-symbol-name
-  (is (= "clodin.runtime.print-i64"
-         (symbol-name "clodin.runtime" "print-i64" :qualified)))
-  (is (= "print-i64" (symbol-name "clodin.runtime" "print-i64" :plain)))
+  (is (= "clodin.core.print-i64"
+         (symbol-name "clodin.core" "print-i64" :qualified)))
+  (is (= "print-i64" (symbol-name "clodin.core" "print-i64" :plain)))
   (is (thrown? clojure.lang.ExceptionInfo
-               (symbol-name "clodin.runtime" "print-i64" :mangled))))
+               (symbol-name "clodin.core" "print-i64" :mangled))))
 
 (defn valid-short-name!
   "Throws unless name can be the short name of a procedure or global. '$' is

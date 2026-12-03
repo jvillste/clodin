@@ -3,8 +3,8 @@
 
   A clodin procedure cannot write to *out* directly: *out* is a JVM Writer,
   while native code only knows libc streams. This namespace therefore provides
-  a JVM upcall stub whose address the compiler stores in the clodin.runtime
-  global clodin-write after every build. clodin.runtime's write-to-out loads
+  a JVM upcall stub whose address the compiler stores in the clodin.core
+  global clodin-write after every build. clodin.core's write-to-out loads
   that pointer and calls it with the bytes to print; the upcall runs on the
   calling JVM thread, so it sees that thread's *out* binding. with-out-str,
   CIDER and a future that conveys bindings all work without any capture lock.
@@ -16,8 +16,8 @@
   but it has no Clojure binding frame, so it sees the root *out* rather than a
   REPL binding. JVM-created threads (future, Thread) are fine.
 
-  Everything above the boundary is ordinary clodin source in clodin.runtime:
-  the formatting helpers, snprintf and the fallback. This namespace holds only
+  Everything above the boundary is ordinary clodin source in clodin.core: the
+  formatting helpers, snprintf and the fallback. This namespace holds only
   what cannot be written in clodin."
 
   (:import (java.lang.foreign Arena FunctionDescriptor Linker Linker$Option

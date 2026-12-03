@@ -80,10 +80,10 @@
   qualified name:
 
   (defproc my.ns/report [value :i64] :void
-    (clodin.runtime/print-i64 value))
+    (clodin.core/print-i64 value))
 
   There is no require, refer or alias form yet. A definition may shadow a
-  built in form such as print or stack-allocate, but an unqualified reference
+  built in form such as let or stack-allocate, but an unqualified reference
   always means the form, so the procedure is then reachable only by its
   qualified name; defproc and defvar warn when that happens.
 
@@ -155,11 +155,12 @@
   :boolean writes true or false. (println) appends a newline. extern printf
   stays raw libc output and goes to the process stdout.
 
-  print and println are forms, not procedures: they are variadic and lowered
-  per operand type to calls to the procedures in the clodin.runtime
-  namespace, which is written in clodin and loaded on demand. Its
-  clodin-write global holds the JVM upcall address, so an offline build leaves
-  it null and the runtime falls back to write(1, ...).
+  print and println are macros in clodin.core, not procedures: they are
+  variadic and lower each operand by its type to the procedures that format
+  it. Those procedures are ordinary clodin code, and only the final write
+  crosses into the JVM. The clodin-write global holds the JVM upcall address,
+  so an offline build leaves it null and the write falls back to
+  write(1, ...).
 
   The procedures the test suite compiles and calls natively live in
   clodin.compiler-test, under test/. The tests here cover the parts that need
@@ -196,8 +197,8 @@
 
 (defonce procedure-registry
   ;; defonce, not def: reloading this namespace must not drop the procedures
-  ;; that clodin.core and clodin.runtime registered, because those namespaces
-  ;; are not reloaded with it and would never re-register them.
+  ;; that clodin.core registered, because that namespace is not reloaded with
+  ;; this one and would never re-register them.
   (atom {}))
 
 ;;; external-registry maps an external C function name to
@@ -205,9 +206,9 @@
 ;;; are declared with the extern macro and resolved by the JIT from the host
 ;;; process, so they need no bitcode of their own.
 (defonce external-registry
-  ;; defonce like the procedure registry: clodin.runtime declares externs such
+  ;; defonce like the procedure registry: clodin.core declares externs such
   ;; as snprintf, and reloading this namespace must not forget them, because
-  ;; re-emitting a runtime body would then fail to resolve the call.
+  ;; re-emitting a core body would then fail to resolve the call.
   (atom {}))
 
 ;;; macro-registry maps a qualified name to
@@ -1207,26 +1208,6 @@
   [type]
   (or type "no value"))
 
-(def ^:private runtime-namespace
-  "The namespace that holds the native print helpers the compiler lowers print
-  and println to. It is written in clodin itself, so it is loaded lazily
-  when an expression that prints is compiled, not required at the top of
-  this namespace, which would be a cycle."
-  "clodin.runtime")
-
-(defonce runtime-loaded
-  (atom false))
-
-(defn- require-runtime!
-  "Loads clodin.runtime once, when the first expression that prints is
-  compiled. The flag is set before the require so the runtime's own defproc
-  forms, which run while it loads, do not recurse."
-  []
-  (when-not @runtime-loaded
-    (reset! runtime-loaded true)
-    (require (symbol runtime-namespace)))
-  nil)
-
 (defonce core-loaded
   (atom false))
 
@@ -1419,59 +1400,6 @@
           (compile-global-store state qualified value))
         (throw (ex-info (str "Cannot set unknown local or global: " name)
                         {:symbol name}))))))
-
-(defn- call-print-helper
-  "Calls one of the print helpers in clodin.runtime with already compiled
-  arguments. Going through emit-procedure-call gives a print the same
-  signature check, stub target and callee record as any other call, so an
-  offline build links the runtime because it is in the call graph."
-  [state helper-name argument-values argument-types]
-  (first (emit-procedure-call state
-                              (names/qualified-name runtime-namespace helper-name)
-                              argument-values argument-types)))
-
-(defn- compile-print-operand
-  "Lowers one print operand according to its clodin type. A string literal is
-  written with its known byte length; a :ptr is treated as a null terminated C
-  string."
-  [state environment operand]
-  (if (string? operand)
-    (let [[state value _type] (compile-expression state environment operand)
-          length (alength (.getBytes ^String operand
-                                     java.nio.charset.StandardCharsets/UTF_8))]
-      (call-print-helper state "print-bytes"
-                         [value (llvm/const-int-of-type (:context state) :i64 length)]
-                         [:ptr :i64]))
-    (let [[state value type] (compile-expression state environment operand)]
-      (case type
-        :i64 (call-print-helper state "print-i64" [value] [:i64])
-        :i32 (call-print-helper state "print-i32" [value] [:i32])
-        :f64 (call-print-helper state "print-f64" [value] [:f64])
-        :f32 (call-print-helper state "print-f32" [value] [:f32])
-        :boolean (call-print-helper state "print-bool" [value] [:boolean])
-        :ptr (call-print-helper state "print-cstr" [value] [:ptr])
-        (throw (ex-info (str "Cannot print a value of type " type)
-                        {:type type :operand operand}))))))
-
-(defn- compile-print
-  "Compiles (print ...) and (println ...). Each operand is formatted by the
-  native print runtime, which writes to the calling thread's *out* through a
-  JVM upcall, or to file descriptor 1 in an offline build. A print does not
-  produce a value."
-  [state environment expression println?]
-  ;; print and println lower to the runtime's procedures, so load the runtime
-  ;; before compiling an expression that prints. Loading it here rather than
-  ;; in define-proc! lets clodin.core finish defining the procedures the
-  ;; runtime calls before the runtime's own bodies are compiled.
-  (require-runtime!)
-  (let [state (reduce (fn [state operand]
-                        (compile-print-operand state environment operand))
-                      state
-                      (rest expression))
-        state (if println?
-                (call-print-helper state "print-newline" [] [])
-                state)]
-    [state nil nil]))
 
 (defn- compile-comparison
   "Compiles a binary comparison into an llvm icmp or fcmp instruction.
@@ -1807,8 +1735,6 @@
          (= operator 'stack-allocate) (compile-stack-allocate state environment expression)
          (= operator 'let) (compile-let state environment expression true)
          (= operator 'set) (compile-set state environment expression)
-         (= operator 'print) (compile-print state environment expression false)
-         (= operator 'println) (compile-print state environment expression true)
          (= operator 'do) (compile-do state environment expression true expected-type)
          (= operator 'label) (compile-label state environment expression)
          (= operator 'goto) (compile-goto state environment expression)
@@ -1886,8 +1812,8 @@
   an unqualified reference always means the form, so a procedure or global
   with one of these names is reachable only by its qualified name."
   '#{+ - * / < <= > >= = do label goto branch let set load store
-     pointer-add to-pointer to-float to-f32 to-i32 to-i64 print println
-     stack-allocate pointer-call ssa phi})
+     pointer-add to-pointer to-float to-f32 to-i32 to-i64 stack-allocate
+     pointer-call ssa phi})
 
 (def ^:private form-type-rules
   "How form-type types a compiler form whose result type is fixed or comes
@@ -1917,8 +1843,6 @@
     stack-allocate :ptr
     store nil
     set nil
-    print nil
-    println nil
     label nil
     goto nil
     branch nil
@@ -2692,7 +2616,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn- install-writer!
-  "Points clodin.runtime/clodin-write at the JVM upcall stub, so a print from
+  "Points clodin.core/clodin-write at the JVM upcall stub, so a print from
   native code reaches the calling thread's *out*. Every build has to do this:
   a monolithic rebuild reinitialises global storage from the source initial
   value, and a reset drops it. Offline builds never call it, so the writer
@@ -2703,7 +2627,7 @@
   address would ask ensure-storage! for one, and in monolithic mode that hook
   compiles the module again while the current build is still in progress."
   [jit]
-  (let [qualified (names/qualified-name runtime-namespace "clodin-write")]
+  (let [qualified (names/qualified-name names/core-namespace "clodin-write")]
     (when-let [entry (globals/entry qualified)]
       ;; Both checks matter: with no recorded address, writing would ask
       ;; ensure-storage! for one and compile the module again.

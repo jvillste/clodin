@@ -1869,7 +1869,7 @@
 ;;; Print runtime
 ;;; ---------------------------------------------------------------------------
 
-(def ^:private writer-global "clodin.runtime/clodin-write")
+(def ^:private writer-global "clodin.core/clodin-write")
 
 (defn- writer-address
   "The address the writer global currently holds, or nil when it is null."
@@ -1883,15 +1883,15 @@
   (testing "a build installs the writer upcall address"
     (is (= (print/writer-address) (writer-address))))
 
-  (testing "a procedure that prints records the runtime as callees"
+  (testing "a procedure that prints records the print procedures as callees"
     (let [callees (:callees (get @compiler/procedure-registry
                                  "clodin.compiler-test/runtime-print-caller"))]
-      (is (contains? callees "clodin.runtime/print-bytes"))
-      (is (contains? callees "clodin.runtime/print-i64"))
-      (is (contains? callees "clodin.runtime/print-newline"))))
+      (is (contains? callees "clodin.core/print-bytes"))
+      (is (contains? callees "clodin.core/print-i64"))
+      (is (contains? callees "clodin.core/print-newline"))))
 
-  (testing "the compiler loads the runtime before a user body is compiled"
-    (is (contains? @compiler/procedure-registry "clodin.runtime/write-to-out"))
+  (testing "the print runtime is part of clodin.core"
+    (is (contains? @compiler/procedure-registry "clodin.core/write-to-out"))
     (is (some? (globals/entry writer-global))))
 
   (testing "a reset installs it again after it was cleared"
