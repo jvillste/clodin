@@ -342,6 +342,10 @@
     (ssa answer 42)
     answer))
 
+(defproc ssa-if-untyped [condition :boolean]
+  (let [value (ssa-if condition 1 2)]
+    value))
+
 ;; The then arm diverges to end, so only else reaches the join block. The
 ;; phi clause for then names an SSA value that is never defined.
 (defproc divergence-aware-phi [flag :boolean] :i64
@@ -542,6 +546,13 @@
 
   (testing "an inferred SSA definition is visible to a later use"
     (is (= 42 (ssa-used-value))))
+
+  (testing "phi infers its type when no expected type is available"
+    (is (= 1 (ssa-if-untyped true)))
+    (is (= 2 (ssa-if-untyped false)))
+    (is (= :i64 (:return-type
+                  (get @compiler/procedure-registry
+                       "clodin.compiler-test/ssa-if-untyped")))))
 
   (testing "a phi ignores an incoming edge from a diverging arm"
     (is (= 9 (divergence-aware-phi true)))

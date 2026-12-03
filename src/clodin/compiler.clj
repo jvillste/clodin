@@ -2266,10 +2266,19 @@
             (body-form-type environment (rest form)))
 
           (= operator 'phi)
-          ;; An explicit type is required when form-type cannot see SSA value
-          ;; types. The compiler form checks the incoming value types too.
-          (when (keyword? (second form))
-            (second form))
+          (let [explicit-type (when (keyword? (second form))
+                                (second form))
+                clauses (if explicit-type
+                          (drop 3 form)
+                          (drop 2 form))]
+            (or explicit-type
+                (some (fn [clause]
+                        (when (and (vector? clause)
+                                   (= 2 (count clause)))
+                          (let [value-name (second clause)]
+                            (when (symbol? value-name)
+                              (:type (get environment value-name))))))
+                      clauses)))
 
           (= operator 'load) (second form)
           (= operator 'buffer-get) (nth form 2)
