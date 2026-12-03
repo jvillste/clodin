@@ -51,6 +51,15 @@
   (do ...) of definitions, and follows the same namespace rules as
   procedures. A macro and a procedure cannot share a qualified name.
   Redefining a macro re-expands and re-emits every dependent procedure.
+  During expansion the macro environment carries ::expected-type and the
+  visible local bindings, so a macro can adapt to the type its position
+  expects. The expected type is nil when no context supplies one.
+
+  Source-level SSA values are defined with (ssa name value) or
+  (ssa name type value). They are immutable LLVM values, not stack
+  temporaries. (phi type join-label [predecessor-label value] ...) merges
+  SSA values from predecessor blocks; the type may be omitted when the
+  compiler can infer it at codegen time.
 
   Local variables are introduced with (let [name value ...] body...) and
   mutated with (set name value). A binding may also be written as
@@ -166,7 +175,7 @@
            (java.lang.invoke MethodHandles MethodType)))
 
 (declare compile-expression compile-body compile-statement compile-do
-         form-type resolve-overload-for-forms)
+         form-type body-form-type resolve-overload-for-forms)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Module state
@@ -510,13 +519,15 @@
                                    (llvm/type-for (:context state) (:type local))
                                    (:value local) (:arena state) nil)]
         [state value (:type local)]))
-    (if-let [qualified (resolve-global-name (:namespace state) name)]
-      (compile-global-reference state qualified)
-      (throw (ex-info (str "Unknown symbol: " name
-                           " (not a local, and not a global of "
-                           (:namespace state) " or " names/core-namespace ")")
-                      {:symbol name
-                       :namespace (:namespace state)})))))
+    (if-let [ssa (get (:ssa state) name)]
+      [state (:value ssa) (:type ssa)]
+      (if-let [qualified (resolve-global-name (:namespace state) name)]
+        (compile-global-reference state qualified)
+        (throw (ex-info (str "Unknown symbol: " name
+                             " (not a local, and not a global of "
+                             (:namespace state) " or " names/core-namespace ")")
+                        {:symbol name
+                         :namespace (:namespace state)}))))))
 
 (defn- float-type?
   [type]
@@ -1601,6 +1612,7 @@
                 (update :callees merge (:callees arm-state))
                 (update :globals into (:globals arm-state))
                 (update :labels merge (:labels arm-state))
+                (update :ssa merge (:ssa arm-state))
                 (update :string-counter max (:string-counter arm-state))))
           state
           arm-states))
@@ -1791,6 +1803,132 @@
             :return-type nil)
      nil nil]))
 
+(defn- same-block?
+  "True when two LLVM block handles name the same block."
+  [left right]
+  (and left right
+       (= (.address ^MemorySegment left) (.address ^MemorySegment right))))
+
+(defn- label-block
+  "The block a label names, or an error when no such label exists."
+  [state label form-name]
+  (let [entry (get (:labels state) label)]
+    (when-not entry
+      (throw (ex-info (str form-name " refers to unknown label " label)
+                      {:label label :form form-name})))
+    (:block entry)))
+
+(defn- validate-ssa-type
+  "Checks that type is one of the scalar SSA types."
+  [type expression]
+  (when-not (contains? #{:boolean :i64 :i32 :f64 :f32 :ptr} type)
+    (throw (ex-info (str "Unsupported SSA type: " (pr-str type))
+                    {:type type :expression expression})))
+  type)
+
+(defn- compile-ssa
+  "Compiles (ssa name value) or (ssa name type value) as an immutable SSA
+  definition in the current block. It produces no language value."
+  [state environment expression expected-type]
+  (let [[name explicit-type value-form]
+        (cond
+          (= 3 (count expression))
+          [(second expression) nil (nth expression 2)]
+          (= 4 (count expression))
+          [(second expression) (nth expression 2) (nth expression 3)]
+          :else
+          (throw (ex-info "ssa expects (ssa name value) or (ssa name type value)"
+                          {:expression expression})))]
+    (when-not (symbol? name)
+      (throw (ex-info (str "ssa name must be a symbol, got " (pr-str name))
+                      {:expression expression})))
+    (when explicit-type (validate-ssa-type explicit-type expression))
+    (let [[state value value-type]
+          (compile-expression state environment value-form
+                              (or explicit-type expected-type))
+          type (or explicit-type value-type)]
+      (when-not type
+        (throw (ex-info (str "ssa value for " name " produces no value")
+                        {:expression expression})))
+      (when (and explicit-type (not= explicit-type value-type))
+        (throw (ex-info (str "ssa " name " declares " explicit-type
+                             " but its value has type " value-type)
+                        {:name name :type explicit-type :value-type value-type})))
+      [(assoc state
+              :ssa (assoc (:ssa state) name
+                          {:value value :type type :block (:current-block state)})
+              :result-value nil
+              :return-type nil)
+       nil nil])))
+
+(defn- compile-phi
+  "Compiles a phi as (phi join-label [pred-label value] ...) or
+  (phi type join-label [pred-label value] ...). Each value must be an SSA
+  definition in the named predecessor block."
+  [state environment expression expected-type]
+  (let [[explicit-type join-label clause-forms]
+        (if (keyword? (second expression))
+          [(second expression) (nth expression 2) (drop 3 expression)]
+          [nil (second expression) (drop 2 expression)])]
+    (when-not (symbol? join-label)
+      (throw (ex-info (str "phi join label must be a symbol, got "
+                           (pr-str join-label))
+                      {:expression expression})))
+    (when explicit-type (validate-ssa-type explicit-type expression))
+    (label-block state join-label "phi")
+    (when (empty? clause-forms)
+      (throw (ex-info "phi needs at least one incoming value"
+                      {:expression expression})))
+    (let [clauses
+          (mapv (fn [clause]
+                  (when-not (and (vector? clause) (= 2 (count clause)))
+                    (throw (ex-info "phi clauses must be [label value]"
+                                    {:clause clause})))
+                  (let [predecessor (nth clause 0)
+                        value-name (nth clause 1)]
+                    (when-not (symbol? predecessor)
+                      (throw (ex-info "phi predecessor must be a label symbol"
+                                      {:clause clause})))
+                    (when-not (symbol? value-name)
+                      (throw (ex-info "phi value must be an SSA name"
+                                      {:clause clause})))
+                    (let [predecessor-block (label-block state predecessor "phi")
+                          ssa (get (:ssa state) value-name)]
+                      (when-not ssa
+                        (throw (ex-info (str "phi refers to unknown SSA value "
+                                             value-name)
+                                        {:value value-name})))
+                      (when-not (same-block? predecessor-block (:block ssa))
+                        (throw (ex-info (str "SSA value " value-name
+                                             " is not defined in predecessor "
+                                             predecessor)
+                                        {:value value-name
+                                         :predecessor predecessor})))
+                      {:value (:value ssa)
+                       :type (:type ssa)
+                       :block predecessor-block})))
+                clause-forms)
+          types (distinct (map :type clauses))
+          result-type (or explicit-type (first types))]
+      (when-not (or explicit-type (= 1 (count types)))
+        (throw (ex-info (str "phi incoming values have mixed types "
+                             (vec types))
+                        {:types (vec types)})))
+      (when (= :void result-type)
+        (throw (ex-info "phi cannot produce :void" {:expression expression})))
+      (when (and explicit-type (not= 1 (count types)))
+        (throw (ex-info (str "phi incoming values have mixed types "
+                             (vec types))
+                        {:types (vec types)})))
+      (let [phi (llvm/build-phi (:builder state)
+                                (llvm/type-for (:context state) result-type)
+                                (:arena state))]
+        (llvm/add-incoming phi (:arena state)
+                           (mapv :value clauses)
+                           (mapv :block clauses))
+        [state phi result-type]))))
+
+
 (defn- compile-when
   "Compiles (when condition body...) as a real branch with no else arm: the
   body runs only when the condition is true, and only then.
@@ -1895,6 +2033,8 @@
          (= operator 'do) (compile-do state environment expression true expected-type)
          (= operator 'label) (compile-label state environment expression)
          (= operator 'goto) (compile-goto state environment expression)
+         (= operator 'ssa) (compile-ssa state environment expression expected-type)
+         (= operator 'phi) (compile-phi state environment expression expected-type)
          :else (compile-call state environment operator (rest expression))))
      :else (throw (ex-info (str "Unsupported clodin expression: " expression)
                            {:expression expression})))))
@@ -1968,7 +2108,7 @@
   with one of these names is reachable only by its qualified name."
   '#{+ - * / < <= > >= = if when do label goto let set load store
      pointer-add buffer-get buffer-set to-pointer to-float to-f32 to-i32
-     to-i64 sqrt abs print println stack-allocate pointer-call})
+     to-i64 sqrt abs print println stack-allocate pointer-call ssa phi})
 
 (def ^:private form-type-rules
   "How form-type types a compiler form whose result type is fixed or comes
@@ -2005,13 +2145,15 @@
     println nil
     when nil
     label nil
-    goto nil})
+    goto nil
+    ssa nil})
 
 (def ^:private form-type-specials
   "The compiler forms whose result type form-type reads from the shape of the
   form itself: the element type of a memory access, the body of a let, the
-  arms of an if, the sequence of a do and the signature of a pointer call."
-  '#{load buffer-get let if do pointer-call})
+  arms of an if, the sequence of a do, a phi's type and the signature of a
+  pointer call."
+  '#{load buffer-get let if do pointer-call phi})
 
 (deftest test-form-type-rules-cover-every-compiler-form
   (is (= compiler-forms
@@ -2061,7 +2203,13 @@
 
           (= operator 'do)
           (when (seq (rest form))
-            (form-type environment (last form)))
+            (body-form-type environment (rest form)))
+
+          (= operator 'phi)
+          ;; An explicit type is required when form-type cannot see SSA value
+          ;; types. The compiler form checks the incoming value types too.
+          (when (keyword? (second form))
+            (second form))
 
           (= operator 'load) (second form)
           (= operator 'buffer-get) (nth form 2)
@@ -2072,7 +2220,7 @@
                                     (assoc environment name {:type declared-type}))
                                   environment
                                   (partition 3 bindings))]
-            (form-type environment (last inner-body)))
+            (body-form-type environment inner-body))
 
           (= operator 'if)
           ;; A malformed if falls through as no value, so that compilation
@@ -2098,6 +2246,33 @@
                              environment qualified (rest form)))
               (:return-type external))))))
     :else nil))
+
+(defn- body-form-type
+  "The type of the last form in a body, with ssa names added to the
+  environment as their definitions are seen."
+  [environment forms]
+  (loop [environment environment
+         forms forms]
+    (if-let [form (first forms)]
+      (let [remaining (rest forms)]
+        (if (and (seq? form) (= 'ssa (first form)))
+          (let [name (second form)
+                explicit-type (when (and (= 4 (count form))
+                                         (keyword? (nth form 2)))
+                                (nth form 2))
+                value-index (if explicit-type 3 2)
+                value-form (nth form value-index nil)
+                type (or explicit-type
+                         (when value-form
+                           (form-type environment value-form)))]
+            (recur (if type
+                     (assoc environment name {:type type})
+                     environment)
+                   remaining))
+          (if (seq remaining)
+            (recur environment remaining)
+            (form-type environment form))))
+      nil)))
 
 (defn- literal-default-type
   "The type an untyped literal falls back to when no position expects a type."
@@ -2288,27 +2463,140 @@
 
         :else form))))
 
+(declare macroexpand-clodin-form macroexpand-body-forms)
+
+(defn- macroexpand-body-forms
+  "Expands body forms, passing expected-type only to the last form and
+  adding ordinary ssa definitions to the environment seen by later macros."
+  [environment forms expected-type]
+  (let [last-index (dec (count forms))]
+    (loop [environment environment
+           index 0
+           result []]
+      (if (>= index (count forms))
+        result
+        (let [expanded (macroexpand-clodin-form
+                       environment (nth forms index)
+                       (when (= index last-index) expected-type))
+              environment
+              (if (and (seq? expanded) (= 'ssa (first expanded)))
+                (let [name (second expanded)
+                      explicit-type (when (and (= 4 (count expanded))
+                                             (keyword? (nth expanded 2)))
+                                      (nth expanded 2))
+                      value-index (if explicit-type 3 2)
+                      value-form (nth expanded value-index nil)
+                      type (or explicit-type
+                               (when value-form
+                                 (form-type environment value-form)))]
+                  (if type
+                    (assoc environment name {:type type})
+                    environment))
+                environment)]
+          (recur environment (inc index) (conj result expanded)))))))
+
 (defn- macroexpand-clodin-form
-  "Recursively expands macro calls in form before type elaboration. A macro
-  call is expanded at the head repeatedly; arguments stay raw until the
-  result is traversed, which is Clojure's expansion order."
-  [environment form]
-  (cond
-    (seq? form)
-    (let [operator (first form)]
-      (if-let [macro-name (resolve-macro-name environment operator)]
-        (macroexpand-clodin-form environment
-                                 (invoke-macro macro-name environment form))
-        (let [expanded (apply list
-                            (map #(macroexpand-clodin-form environment %) form))]
-          (if (meta form) (with-meta expanded (meta form)) expanded))))
-    (vector? form) (mapv #(macroexpand-clodin-form environment %) form)
-    (map? form) (into (empty form)
-                      (map (fn [[key value]]
-                             [key (macroexpand-clodin-form environment value)]))
-                      form)
-    (symbol? form) (normalize-macro-symbol form)
-    :else form))
+  "Recursively expands macro calls before type elaboration. expected-type is
+  the type the surrounding position wants, or nil. Macros receive it as
+  ::expected-type in &env, and the special forms forward it to their value
+  positions so nested macros see the same context."
+  ([environment form]
+   (macroexpand-clodin-form environment form nil))
+  ([environment form expected-type]
+   (cond
+     (seq? form)
+     (let [operator (normalize-macro-symbol (first form))]
+       (if-let [macro-name (resolve-macro-name environment operator)]
+         (let [macro-environment (assoc environment ::expected-type expected-type)]
+           (macroexpand-clodin-form
+            macro-environment
+            (invoke-macro macro-name macro-environment form)
+            expected-type))
+         (cond
+           (= operator 'let)
+           (let [[_ bindings & body] form]
+             (if (vector? bindings)
+               (let [[expanded-bindings binding-environment]
+                     (loop [index 0 result [] binding-environment environment]
+                       (if (>= index (count bindings))
+                         [result binding-environment]
+                         (let [binding-name (nth bindings index)
+                               annotated? (and (< (inc index) (count bindings))
+                                               (keyword? (nth bindings (inc index))))
+                               value-index (if annotated? (+ index 2) (inc index))]
+                           (when (>= value-index (count bindings))
+                             (throw (ex-info (str "let binding " binding-name
+                                                  " needs a value")
+                                             {:bindings bindings})))
+                           (let [value-type (when annotated? (nth bindings (inc index)))
+                                 expanded-value (macroexpand-clodin-form
+                                                 binding-environment
+                                                 (nth bindings value-index)
+                                                 value-type)
+                                 binding-type (or value-type
+                                                  (form-type binding-environment
+                                                             expanded-value))
+                                 binding-environment
+                                 (if binding-type
+                                   (assoc binding-environment binding-name
+                                          {:type binding-type})
+                                   binding-environment)
+                                 result (cond-> (conj result binding-name)
+                                          annotated? (conj value-type)
+                                          true (conj expanded-value))]
+                             (recur (inc value-index) result
+                                    binding-environment)))))]
+                 (apply list 'let expanded-bindings
+                        (macroexpand-body-forms binding-environment body
+                                                 expected-type)))
+               (let [expanded (apply list 'let
+                                     (map #(macroexpand-clodin-form environment % nil)
+                                          bindings))]
+                 (apply list expanded
+                        (macroexpand-body-forms environment body expected-type)))))
+
+           (= operator 'do)
+           (apply list 'do
+                  (macroexpand-body-forms environment (rest form) expected-type))
+
+           (= operator 'if)
+           (if (>= (count form) 4)
+             (list 'if
+                   (macroexpand-clodin-form environment (nth form 1) nil)
+                   (macroexpand-clodin-form environment (nth form 2) expected-type)
+                   (macroexpand-clodin-form environment (nth form 3) expected-type))
+             (apply list 'if
+                    (map #(macroexpand-clodin-form environment % nil) (rest form))))
+
+           (= operator 'ssa)
+           (let [explicit-type (when (and (= 4 (count form))
+                                          (keyword? (nth form 2)))
+                                 (nth form 2))
+                 value-index (if explicit-type 3 2)]
+             (if (< value-index (count form))
+               (let [expanded-value (macroexpand-clodin-form
+                                     environment
+                                     (nth form value-index)
+                                     (or explicit-type expected-type))]
+                 (if explicit-type
+                   (list 'ssa (nth form 1) explicit-type expanded-value)
+                   (list 'ssa (nth form 1) expanded-value)))
+               (apply list 'ssa
+                      (map #(macroexpand-clodin-form environment % nil)
+                           (rest form)))))
+
+           :else
+           (let [expanded (apply list operator
+                                 (map #(macroexpand-clodin-form environment % nil)
+                                      (rest form)))]
+             (if (meta form) (with-meta expanded (meta form)) expanded)))))
+     (vector? form) (mapv #(macroexpand-clodin-form environment % nil) form)
+     (map? form) (into (empty form)
+                       (map (fn [[key value]]
+                              [key (macroexpand-clodin-form environment value nil)]))
+                       form)
+     (symbol? form) (normalize-macro-symbol form)
+     :else form)))
 
 (defn- annotate-top-level-expansion
   "Marks the top-level forms an expansion produced and descends into a do
@@ -2495,14 +2783,16 @@
       (if (meta form) (with-meta elaborated (meta form)) elaborated))))
 
 (defn- prepare-body-forms
-  "Macroexpands source-forms and elaborates the result. Returns
-  [elaborated-forms used-macro-names], where used-macro-names is the set of
-  qualified macros the expansion depended on."
-  [environment source-forms]
-  (let [dependencies (atom #{})
-        expanded (binding [*macro-dependencies* dependencies]
-                   (mapv #(macroexpand-clodin-form environment %) source-forms))]
-    [(mapv #(elaborate-form environment %) expanded) @dependencies]))
+  "Macroexpands source-forms with the expected type of the last form and
+  elaborates the result. Returns [elaborated-forms used-macro-names]."
+  ([environment source-forms]
+   (prepare-body-forms environment source-forms nil))
+  ([environment source-forms expected-type]
+   (let [dependencies (atom #{})
+         expanded (binding [*macro-dependencies* dependencies]
+                    (macroexpand-body-forms environment source-forms
+                                             expected-type))]
+     [(mapv #(elaborate-form environment %) expanded) @dependencies])))
 
 (deftest test-elaborate-form
   (testing "an untyped binding is given the type of its value"
@@ -2553,7 +2843,7 @@
                    :function function :entry-block entry-block :current-block entry-block
                    :procedure-name emitted-name :string-counter 0
                    :namespace referring-namespace
-                   :callees {} :globals #{} :labels {}}
+                   :callees {} :globals #{} :labels {} :ssa {}}
             environment (into {} (map (fn [param-name param-type index]
                                         [param-name {:type param-type
                                                      :value (llvm/get-param function index)
@@ -2912,10 +3202,10 @@
 (defn- infer-return-type
   "The return type inferred from an entry's AST, or nil for a void body."
   [entry]
-  (form-type (inference-environment (:namespace entry)
+  (body-form-type (inference-environment (:namespace entry)
                                           (:param-names entry)
                                           (:param-types entry))
-                   (last (:ast entry))))
+                  (:ast entry)))
 
 (defn- settle-signatures!
   "Recomputes every inferred return type until the registry is consistent.
@@ -2947,7 +3237,10 @@
           environment (inference-environment (:namespace entry)
                                             (:param-names entry)
                                             (:param-types entry))
-          [ast macros] (prepare-body-forms environment source-forms)]
+          [ast macros] (prepare-body-forms
+                        environment source-forms
+                        (when-not (= :void (:explicit-return-type entry))
+                          (:explicit-return-type entry)))]
       (swap! procedure-registry assoc name
              (assoc entry
                     :source-ast source-forms
@@ -3106,11 +3399,14 @@
         ;; below reads the expanded, typed forms. The source forms are kept
         ;; so a macro redefinition can expand this procedure again.
         source-forms (vec body-forms)
-        [body-forms macro-dependencies] (prepare-body-forms environment source-forms)
+        [body-forms macro-dependencies] (prepare-body-forms
+                                        environment source-forms
+                                        (when-not (= :void explicit-return-type)
+                                          explicit-return-type))
         ;; A declared return type is never inferred, and :void means the body
         ;; is a statement, so there is no value to infer from.
         inferred (when-not explicit-return-type
-                   (form-type environment (last body-forms)))
+                   (body-form-type environment body-forms))
         return-type (if (= :void explicit-return-type)
                       nil
                       (or explicit-return-type inferred))

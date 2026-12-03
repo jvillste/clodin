@@ -25,32 +25,24 @@ call. What is left:
 
 ## SSA values, phi and typed macro expansion
 
-- [ ] Add source-level SSA definitions.
+SSA definitions, raw phi, the expected type in the macro environment and
+typed local-scope building during expansion are implemented. Remaining:
 
-  `(ssa name value)` defines an immutable SSA value in the current block.
-  A use must be dominated by its definition, except that phi operands are
-  defined in their predecessor blocks. Macros generate unique names with
-  `gensym`. Keep mutable `let` locals on the stack for now; loop-carried
-  SSA values and loop phis are a later step.
+- [ ] Add full dominance checking for SSA uses.
 
-- [ ] Add a phi form.
+  Phi operands are checked against their predecessor block, but an ordinary
+  use after a branch is currently left to LLVM's verifier. The compiler
+  should reject a use whose definition does not dominate it.
 
-  `(phi join-label [then-label then-value] [else-label else-value])` emits
-  an LLVM phi in the join block from SSA values defined in the predecessor
-  blocks. The form checks that each named block is a predecessor and that
-  the incoming values share one type.
+- [ ] Add loop-carried SSA values and loop phis.
 
-- [ ] Pass the expected type to macros during typed elaboration.
+  Mutable `let` locals stay on the stack. Full SSA locals require discovering
+  values assigned in a loop and synthesizing phis at the loop header.
 
-  Extend the macro environment with `::expected-type` and expand macros
-  while local scopes and let types are being built, so a macro sees the
-  type its position expects. Expected type may be nil when no context
-  supplies one. Move macro expansion out of the whole-body prepass and
-  into elaboration/codegen without creating a second type-rule set.
-
-  Test this with a macro-generated value `if` built from `branch`, `ssa`
-  and `phi`. A branch-aware phi variant is only needed if raw SSA and phi
-  cannot express the same code, or if the macro API becomes too awkward.
+- [ ] Decide whether macro expansion should move out of the whole-body
+      prepass into codegen proper. The current typed prepass already supplies
+      expected types and let/ssa scopes, but expansion is not demand-driven
+      per expression.
 
 ## Standing decisions
 
