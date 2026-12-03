@@ -1,10 +1,14 @@
 (ns clodin.core
-  "The procedures every clodin namespace sees unqualified, like clojure.core.
+  "The procedures and macros every clodin namespace sees unqualified, like
+  clojure.core.
 
   They are written in clodin itself and loaded lazily by clodin.compiler on
   the first procedure definition, because they need the defproc macro from
-  that namespace. A procedure here is ordinary clodin code, so it is compiled,
-  reloaded and linked like any other.
+  that namespace. A procedure here is ordinary clodin code, so it is
+  compiled, reloaded and linked like any other. A macro here is a derived
+  form: if, when and while lower control flow to branch, label, goto, ssa
+  and phi, sqrt and abs dispatch on the operand type, and buffer-get and
+  buffer-set scale an index by the element size.
 
   The file is written bottom up: the first procedures use only the few forms
   the compiler provides, and later ones build on the procedures above them.
@@ -16,7 +20,8 @@
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
   (:refer-clojure :exclude [not min max while])
   (:require [clodin.compiler :as compiler
-            :refer [defproc extern macro]]))
+            :refer [defproc extern macro]]
+            [clodin.names :as names]))
 
 (defproc not [value :boolean]
   (= false value))
@@ -61,6 +66,33 @@
          ~else
          (~'label ~join-label)))))
 
+;; when is a macro over branch, label and goto, like while below. It does not
+;; expand to if: a statement form must not grow a value, and an if in value
+;; position would merge the arms with a phi.
+(macro ^:no-clojure-wrapper when [condition & body]
+  (let [then-label (gensym "when-then")
+        end-label (gensym "when-end")]
+    `(do
+       (~'branch ~condition ~then-label ~end-label)
+       (~'label ~then-label)
+       ~@body
+       (~'goto ~end-label)
+       (~'label ~end-label))))
+
+;; Buffer access is an index scaled by the element size plus a load or a
+;; store. The size is a compiler type-layout fact, so the macros ask the
+;; compiler for it while they expand.
+(macro ^:no-clojure-wrapper buffer-get [pointer type index]
+  `(~'load ~type
+           (~'pointer-add ~pointer
+                          (~'* ~index ~(compiler/element-size type)))))
+
+(macro ^:no-clojure-wrapper buffer-set [pointer type index value]
+  `(~'store ~type
+            (~'pointer-add ~pointer
+                           (~'* ~index ~(compiler/element-size type)))
+            ~value))
+
 ;; LLVM intrinsics are declared like any other external function. The suffix
 ;; names the overload, so llvm.minnum.f64 is the f64 version of llvm.minnum.
 ;; LLVM recognizes the declaration by its name and lowers the call to an
@@ -100,6 +132,28 @@
 
 (defproc sqrt-f32 [value :f32]
   (llvm.sqrt.f32 value))
+
+;; sqrt and abs pick the procedure above that implements them for the operand
+;; type. The operand type is asked of the compiler at expansion time, the
+;; same way if decides between a value and a statement expansion.
+(def ^:private math-procedures
+  {:sqrt {:f64 'sqrt-f64 :f32 'sqrt-f32}
+   :abs {:f64 'abs-f64 :f32 'abs-f32 :i64 'abs-i64 :i32 'abs-i32}})
+
+(macro ^:no-clojure-wrapper sqrt [value]
+  (let [type (compiler/macro-form-type &env value)]
+    (if-let [procedure (get-in math-procedures [:sqrt type])]
+      `(~(symbol names/core-namespace (str procedure)) ~value)
+      (throw (ex-info (str "sqrt expects a float operand, got "
+                           (or type "no value"))
+                      {:type type :form &form})))))
+
+(macro ^:no-clojure-wrapper abs [value]
+  (let [type (compiler/macro-form-type &env value)]
+    (if-let [procedure (get-in math-procedures [:abs type])]
+      `(~(symbol names/core-namespace (str procedure)) ~value)
+      (throw (ex-info (str "abs expects a number, got " (or type "no value"))
+                      {:type type :form &form})))))
 
 (defproc min-i64 [a :i64 b :i64]
   (llvm.smin.i64 a b))

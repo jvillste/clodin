@@ -212,6 +212,15 @@
 (defproc abs-int [x :i64]
   (abs x))
 
+(defproc sqrt-f32-of [x :f32]
+  (sqrt x))
+
+(defproc abs-f32-value [x :f32]
+  (abs x))
+
+(defproc abs-i32-value [x :i32]
+  (abs x))
+
 (defproc min-two [a :f64 b :f64]
   (min a b))
 
@@ -563,6 +572,47 @@
           (catch clojure.lang.Compiler$CompilerException error
             (boolean (re-find #"conflicts with a procedure"
                               (ex-message (ex-cause error)))))))))
+
+(deftest test-core-derived-forms
+  (testing "sqrt and abs pick the procedure for the operand type"
+    (is (= 3.0 (sqrt-of 9.0)))
+    (is (= 3.0 (sqrt-f32-of 9.0)))
+    (is (= 7 (abs-int -7)))
+    (is (= 7 (abs-i32-value -7)))
+    (is (= 7.5 (abs-float -7.5)))
+    (is (= 7.5 (abs-f32-value -7.5))))
+
+  (testing "an operand no procedure covers is refused while expanding"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"sqrt expects a float operand"
+                          (compiler/define-proc! "clodin.compiler-test"
+                            "sqrt-of-integer" ['value] [:i64]
+                            '[(sqrt value)] nil false)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"abs expects a number"
+                          (compiler/define-proc! "clodin.compiler-test"
+                            "abs-of-pointer" ['value] [:ptr]
+                            '[(abs value)] nil false))))
+
+  (testing "a buffer type with no element size is refused while expanding"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No buffer element size"
+                          (compiler/define-proc! "clodin.compiler-test"
+                            "buffer-get-void" ['pointer] [:ptr]
+                            '[(buffer-get pointer :void 0)]
+                            nil false))))
+
+  (testing "the macros produce the type of the form they lower to"
+    (let [environment {:clodin.compiler/namespace "clodin.compiler-test"
+                       'pointer {:type :ptr}
+                       'integer {:type :i64}
+                       'flag {:type :boolean}}]
+      (is (= :i64 (compiler/macro-form-type
+                   environment '(buffer-get pointer :i64 0))))
+      (is (= :i32 (compiler/macro-form-type
+                   environment '(buffer-get pointer :i32 integer))))
+      (is (= :f64 (compiler/macro-form-type environment '(sqrt 9.0))))
+      (is (= :i32 (compiler/macro-form-type environment '(abs (to-i32 integer)))))
+      (is (nil? (compiler/macro-form-type
+                 environment '(when flag (set integer 1))))))))
 
 (deftest test-ssa-and-phi
   (testing "a macro can build a value if from ssa and phi"
@@ -968,6 +1018,7 @@
   (is (= 1.5 (f32-from-f64 1.5)))
   (is (= 3.0 (f32-from-i64 3))))
 
+
 ;;; ---------------------------------------------------------------------------
 ;;; External C functions
 ;;; ---------------------------------------------------------------------------
@@ -1040,6 +1091,7 @@
 
 (defproc seed-random [seed :i32]
   (srand seed))
+
 
 ;;; ---------------------------------------------------------------------------
 ;;; Printing, conversion and boolean procedures
@@ -1207,6 +1259,7 @@
     (is (thrown? clojure.lang.ExceptionInfo
                  (compiler/set-optimization-level! :O9)))))
 
+
 ;;; ---------------------------------------------------------------------------
 ;;; Reloadable mode
 ;;; ---------------------------------------------------------------------------
@@ -1323,6 +1376,7 @@
         (compiler/set-optimization-level! previous-level)
         (.close arena)))))
 
+
 ;;; ---------------------------------------------------------------------------
 ;;; Globals reached from native code
 ;;; ---------------------------------------------------------------------------
@@ -1405,6 +1459,7 @@
       (finally
         (reset! compiler/globals-test-boolean true)
         (compiler/set-optimization-level! previous-level)))))
+
 
 ;;; ---------------------------------------------------------------------------
 ;;; Global storage through a native rebuild
@@ -1512,6 +1567,7 @@
       (swap! compiler/procedure-handles dissoc
              "clodin.compiler/globals-test-retyped-reader")
       (compiler/set-build-mode! :monolithic))))
+
 
 ;;; ---------------------------------------------------------------------------
 ;;; Helpers that hand native code a real address
@@ -1664,6 +1720,7 @@
                                 value)]
                             nil false)))))
 
+
 ;;; ---------------------------------------------------------------------------
 ;;; Statement position and :void return types
 ;;; ---------------------------------------------------------------------------
@@ -1806,6 +1863,7 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unsupported return type"
                           (compiler/define-proc! "clodin.compiler" "unsupported-return" [] []
                             '[1] :i8 false)))))
+
 
 ;;; ---------------------------------------------------------------------------
 ;;; Print runtime
