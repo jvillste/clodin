@@ -25,7 +25,8 @@
   (:refer-clojure :exclude [abs not min max while])
   (:require [clodin.compiler :as compiler
              :refer [defproc defproc- defvar extern macro]]
-            [clodin.names :as names]))
+            [clodin.names :as names]
+            [clodin.types :as types]))
 
 (defproc not [value :boolean]
   (= false value))
@@ -84,18 +85,38 @@
        (~'label ~end-label))))
 
 ;; Buffer access is an index scaled by the element size plus a load or a
-;; store. The size is a compiler type-layout fact, so the macros ask the
-;; compiler for it while they expand.
-(macro ^:no-clojure-wrapper buffer-get [pointer type index]
-  `(~'load ~type
-           (~'pointer-add ~pointer
-                          (~'* ~index ~(compiler/element-size type)))))
+;; store. A typed pointer carries the element type, so (buffer-get pointer
+;; index) and (buffer-set pointer index value) need nothing else; the
+;; four-argument spelling takes the type for an untyped :ptr. The size is a
+;; compiler type-layout fact, so the macros ask the compiler for it while
+;; they expand.
+(macro ^:no-clojure-wrapper buffer-get [pointer & arguments]
+  (if (= 1 (count arguments))
+    (let [element-type (types/pointee-type
+                        (compiler/macro-form-type &env pointer))
+          index (first arguments)]
+      `(~'load (~'pointer-add ~pointer
+                              (~'* ~index
+                                   ~(compiler/element-size element-type)))))
+    (let [[type index] arguments]
+      `(~'load ~type
+               (~'pointer-add ~pointer
+                              (~'* ~index ~(compiler/element-size type)))))))
 
-(macro ^:no-clojure-wrapper buffer-set [pointer type index value]
-  `(~'store ~type
-            (~'pointer-add ~pointer
-                           (~'* ~index ~(compiler/element-size type)))
-            ~value))
+(macro ^:no-clojure-wrapper buffer-set [pointer & arguments]
+  (if (= 2 (count arguments))
+    (let [element-type (types/pointee-type
+                        (compiler/macro-form-type &env pointer))
+          [index value] arguments]
+      `(~'store (~'pointer-add ~pointer
+                               (~'* ~index
+                                    ~(compiler/element-size element-type)))
+                ~value))
+    (let [[type index value] arguments]
+      `(~'store ~type
+                (~'pointer-add ~pointer
+                               (~'* ~index ~(compiler/element-size type)))
+                ~value))))
 
 ;; LLVM intrinsics are declared like any other external function. The suffix
 ;; names the overload, so llvm.minnum.f64 is the f64 version of llvm.minnum.

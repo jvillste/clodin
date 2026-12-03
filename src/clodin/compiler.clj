@@ -22,15 +22,22 @@
   There is no not= form: write (not (= a b)), which composes the not
   procedure with =.
 
-  Pointers use the :ptr type. Memory is accessed with
-  (load type pointer), (store type pointer value), (pointer-add pointer
-  offset) and (to-pointer integer-address).
+  Pointers are the untyped :ptr or the typed [T :*]. A typed pointer carries
+  its element type, so (load pointer) and (store pointer value) need no type
+  argument and a mismatched access is caught at compile time. The type can
+  still be written out, (load type pointer), for the untyped :ptr that a C
+  function or the host hands over. (cast value type) is the explicit
+  conversion between scalar and pointer types. (pointer-add pointer offset)
+  keeps the pointer's type and counts bytes. (size-of type) and (align-of
+  type) are compile-time :i64 constants. (trap) aborts the process and does
+  not return.
 
-  Uniform element buffers are read and written with (buffer-get pointer
-  type index) and (buffer-set pointer type index value), where index counts
-  elements: the offset is index times the element size (8 bytes for
-  :i64/:f64/:ptr, 4 bytes for :i32/:f32, 1 byte for :boolean). Both are
-  macros in clodin.core over pointer-add, *, load and store.
+  A typed pointer is indexed with (buffer-get pointer index) and
+  (buffer-set pointer index value), where index counts elements and is
+  scaled by the element size. Both are macros in clodin.core over
+  pointer-add, *, load and store; the older (buffer-get pointer type index)
+  spelling is only needed for an untyped :ptr. Every pointer is the same
+  opaque LLVM pointer type, so a typed pointer costs no instruction.
 
   External C functions are declared with extern, for example
   (extern printf [:ptr] :i32 :varargs). The JIT resolves the symbol from the
@@ -141,9 +148,9 @@
   clojure.core, not compiler forms; at :O3 LLVM inlines them, so not costs
   the same single xor instruction as the form did.
 
-  Raw memory is reached through (load type pointer), (store type pointer
-  value), (pointer-add pointer offset), (buffer-get pointer type index) and
-  (buffer-set pointer type index value). (stack-allocate byte-count alignment)
+  Raw memory is reached through (load pointer), (store pointer value),
+  (pointer-add pointer offset), (buffer-get pointer index) and
+  (buffer-set pointer index value). (stack-allocate byte-count alignment)
   reserves an uninitialised block on the stack and yields a :ptr to it, one
   block per call however often a loop runs it. (pointer-call pointer
   [param-types] return-type arguments...) calls a function address with its
@@ -178,6 +185,7 @@
   (:require [clodin.globals :as globals]
             [clodin.llvm-api :as llvm]
             [clodin.names :as names]
+            [clodin.types :as types]
             [clodin.print :as print]
             [clojure.java.io :as io]
             [clojure.java.shell :as shell]
@@ -189,7 +197,7 @@
 
 (declare compile-expression compile-body compile-statement compile-do
          form-type body-form-type resolve-overload-for-forms
-         macroexpand-clodin-form)
+         macroexpand-clodin-form type-name)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Module state
@@ -249,41 +257,44 @@
     (println (str "WARNING: " message)))
   nil)
 
-(def ^:private supported-types #{:i64 :i32 :f64 :f32 :ptr})
-
 (defn register-external!
   "Registers the signature of an external C function so clodin procedures can
   call it. The function is resolved by the JIT from the host process at call
-  time. varargs? declares a C variadic function such as printf."
+  time. varargs? declares a C variadic function such as printf. Parameter
+  types are normalized here, so [:f32 :* :*] and [[:f32 :*] :*] name the same
+  function."
   [name param-types return-type varargs?]
   (when-not (symbol? name)
     (throw (ex-info "External function name must be a symbol" {:name name})))
   (when-not (vector? param-types)
     (throw (ex-info "External function parameter types must be a vector"
                     {:name name :param-types param-types})))
-  (doseq [type (concat param-types (when return-type [return-type]))]
-    (when-not (contains? supported-types type)
-      (throw (ex-info (str "Unsupported external function type: " type)
-                      {:name name :type type}))))
-  (when (contains? @procedure-registry (str name))
-    (throw (ex-info (str "External function " name
-                         " conflicts with a clodin procedure of the same name")
-                    {:name name})))
-  (let [signature {:param-types (vec param-types)
-                   :return-type return-type
-                   :varargs? (boolean varargs?)}
-        existing (get @external-registry (str name))]
-    ;; Re-declaring with another signature replaces it, so editing an extern
-    ;; and reloading its namespace takes effect. Bodies already emitted keep
-    ;; the call they emitted, though: their bitcode is reused on every
-    ;; rebuild, so the warning says what has to be redefined.
-    (when (and existing (not= existing signature))
-      (warn! (str "external function " name " is redeclared with " signature
-                  " instead of " existing
-                  "; procedures that call it keep the old call until they are"
-                  " redefined")))
-    (swap! external-registry assoc (str name) signature))
-  nil)
+  (let [param-types (mapv types/normalize-or-form param-types)
+        return-type (when return-type
+                      (types/normalize-or-form return-type))]
+    (doseq [type (concat param-types (when return-type [return-type]))]
+      (when-not (types/value-type? type)
+        (throw (ex-info (str "Unsupported external function type: " (pr-str type))
+                        {:name name :type type}))))
+    (when (contains? @procedure-registry (str name))
+      (throw (ex-info (str "External function " name
+                           " conflicts with a clodin procedure of the same name")
+                      {:name name})))
+    (let [signature {:param-types param-types
+                     :return-type return-type
+                     :varargs? (boolean varargs?)}
+          existing (get @external-registry (str name))]
+      ;; Re-declaring with another signature replaces it, so editing an extern
+      ;; and reloading its namespace takes effect. Bodies already emitted keep
+      ;; the call they emitted, though: their bitcode is reused on every
+      ;; rebuild, so the warning says what has to be redefined.
+      (when (and existing (not= existing signature))
+        (warn! (str "external function " name " is redeclared with " signature
+                    " instead of " existing
+                    "; procedures that call it keep the old call until they are"
+                    " redefined")))
+      (swap! external-registry assoc (str name) signature))
+    nil))
 
 (defmacro extern
   "Declares an external C function so clodin procedures can call it.
@@ -357,15 +368,20 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn value-layout
+  "The Java memory layout of one value of a clodin type. Every pointer, typed
+  or untyped, is an address at the JVM boundary."
   [type]
-  (case type
-    :boolean ValueLayout/JAVA_BOOLEAN
-    :i64 ValueLayout/JAVA_LONG
-    :i32 ValueLayout/JAVA_INT
-    :f64 ValueLayout/JAVA_DOUBLE
-    :f32 ValueLayout/JAVA_FLOAT
-    :ptr ValueLayout/ADDRESS
-    (throw (ex-info (str "Unsupported clodin type: " type) {:type type}))))
+  (let [type (types/normalize-type type)]
+    (if (types/pointer? type)
+      ValueLayout/ADDRESS
+      (case type
+        :boolean ValueLayout/JAVA_BOOLEAN
+        :i64 ValueLayout/JAVA_LONG
+        :i32 ValueLayout/JAVA_INT
+        :f64 ValueLayout/JAVA_DOUBLE
+        :f32 ValueLayout/JAVA_FLOAT
+        (throw (ex-info (str "Unsupported clodin type: " (pr-str type))
+                        {:type type}))))))
 
 (deftest test-value-layout
   (is (= ValueLayout/JAVA_BOOLEAN (value-layout :boolean)))
@@ -374,6 +390,9 @@
   (is (= ValueLayout/JAVA_DOUBLE (value-layout :f64)))
   (is (= ValueLayout/JAVA_FLOAT (value-layout :f32)))
   (is (= ValueLayout/ADDRESS (value-layout :ptr)))
+  (testing "a typed pointer is an address like the untyped one"
+    (is (= ValueLayout/ADDRESS (value-layout [:i64 :*])))
+    (is (= ValueLayout/ADDRESS (value-layout [:f32 :* :*]))))
   (is (thrown? clojure.lang.ExceptionInfo (value-layout :i8))))
 
 (defn- function-descriptor
@@ -386,27 +405,32 @@
 
 (defn coerce-argument
   "Converts a clojure value into the java value that the panama downcall
-  descriptor expects for the given clodin type."
+  descriptor expects for the given clodin type. A typed pointer takes the
+  same value as :ptr: a MemorySegment, an integer address or nil."
   [type value]
-  (case type
-    :boolean (cond
-               (instance? Boolean value) value
-               (integer? value) (not (zero? value))
-               :else (throw (ex-info (str "Expected a boolean or integer for :boolean, got "
-                                          (some-> value class .getName))
-                                     {:type type :value value})))
-    :i64 (long value)
-    :i32 (int value)
-    :f64 (double value)
-    :f32 (float value)
-    :ptr (cond
-           (instance? MemorySegment value) value
-           (nil? value) (MemorySegment/ofAddress 0)
-           (integer? value) (MemorySegment/ofAddress (long value))
-           :else (throw (ex-info (str "Expected a MemorySegment or integer address for :ptr, got "
-                                      (some-> value class .getName))
-                                 {:type type :value value})))
-    (throw (ex-info (str "Unsupported clodin type: " type) {:type type}))))
+  (let [type (types/normalize-type type)]
+    (if (types/pointer? type)
+      (cond
+        (instance? MemorySegment value) value
+        (nil? value) (MemorySegment/ofAddress 0)
+        (integer? value) (MemorySegment/ofAddress (long value))
+        :else (throw (ex-info (str "Expected a MemorySegment or integer address for "
+                                   (pr-str type) ", got "
+                                   (some-> value class .getName))
+                              {:type type :value value})))
+      (case type
+        :boolean (cond
+                   (instance? Boolean value) value
+                   (integer? value) (not (zero? value))
+                   :else (throw (ex-info (str "Expected a boolean or integer for :boolean, got "
+                                              (some-> value class .getName))
+                                         {:type type :value value})))
+        :i64 (long value)
+        :i32 (int value)
+        :f64 (double value)
+        :f32 (float value)
+        (throw (ex-info (str "Unsupported clodin type: " (pr-str type))
+                        {:type type}))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Expression compilation
@@ -656,6 +680,11 @@
       (throw (ex-info (str "Mixed operand types " (vec distinct-types)
                            " for operator " operator)
                       {:operator operator :types types})))
+    (when-not (or (integer-type? (first distinct-types))
+                  (float-type? (first distinct-types)))
+      (throw (ex-info (str "Arithmetic needs numeric operands, got "
+                           (type-name (first distinct-types)))
+                      {:operator operator :type (first distinct-types)})))
     (let [type (first distinct-types)
           builder (:builder state)
           arena (:arena state)
@@ -701,7 +730,7 @@
   "A stable text form for a parameter type list, used in registry keys and
   native symbol suffixes."
   [param-types]
-  (let [type-names (map name param-types)]
+  (let [type-names (map types/type-text param-types)]
     (if (seq type-names)
       (string/join "$" type-names)
       "0")))
@@ -1033,46 +1062,97 @@
                                          (:arena state) value global-name)]
     [(update state :string-counter inc) global :ptr]))
 
-(defn- compile-load
-  "Compiles (load type pointer) into an llvm load instruction."
-  [state environment expression]
-  (when-not (= 3 (count expression))
-    (throw (ex-info "load expects (load type pointer)" {:expression expression})))
-  (let [[element-type pointer-form] (rest expression)
-        [state pointer-value pointer-type]
-        (compile-expression state environment pointer-form)]
-    (when-not (= :ptr pointer-type)
-      (throw (ex-info (str "load expects a :ptr pointer, got " pointer-type)
-                      {:type pointer-type})))
-    (let [result (llvm/build-load (:builder state)
-                                  (llvm/type-for (:context state) element-type)
-                                  pointer-value (:arena state) nil)]
-      [state result element-type])))
+(defn- checked-pointer-type
+  "The type of a form that dereferences a pointer. A load, a store and a
+  pointer-add need a pointer; anything else is the programmer's error."
+  [pointer-type form-name]
+  (if (types/pointer? pointer-type)
+    pointer-type
+    (throw (ex-info (str form-name " expects a pointer, got "
+                         (pr-str pointer-type))
+                    {:type pointer-type}))))
 
-(defn- compile-store
-  "Compiles (store type pointer value) into an llvm store instruction.
-  A store does not produce a value."
+(defn- element-type-of
+  "The element type an access reads or writes. A typed pointer carries it,
+  so a written type is only needed for an untyped :ptr; when both are
+  present they must agree, so a stale cast cannot silently reinterpret."
+  [element-type-form pointer-type form-name]
+  (let [pointee (when (types/typed-pointer? pointer-type)
+                  (types/pointee-type pointer-type))
+        element-type (if element-type-form
+                       (types/normalize-type element-type-form)
+                       (or pointee
+                           (throw (ex-info (str form-name " needs the element type: "
+                                                (pr-str pointer-type)
+                                                " is an untyped pointer")
+                                           {:type pointer-type}))))]
+    (when-not (types/value-type? element-type)
+      (throw (ex-info (str form-name " cannot access " (pr-str element-type))
+                      {:element-type element-type})))
+    (when (and pointee (not= element-type pointee))
+      (throw (ex-info (str form-name " accesses " (pr-str element-type)
+                           " through a pointer to " (pr-str pointee))
+                      {:type pointer-type :element-type element-type})))
+    element-type))
+
+(defn- load-and-store-arguments
+  "Splits the arguments of a load or store into [element-type-form
+  pointer-form ...]. untyped form is (load pointer), typed is (load type
+  pointer)."
+  [expression argument-counts form-name]
+  (let [arguments (rest expression)]
+    (case (count arguments)
+      1 [nil (first arguments)]
+      2 [(first arguments) (second arguments)]
+      (throw (ex-info (str form-name " expects (" form-name " pointer"
+                           " ...) or (" form-name " type pointer ...)")
+                      {:expression expression :counts argument-counts})))))
+
+(defn- compile-load
+  "Compiles (load pointer) or (load type pointer) into an llvm load. The
+  element type comes from a typed pointer, so the written form is only
+  needed for an untyped :ptr."
   [state environment expression]
-  (when-not (= 4 (count expression))
-    (throw (ex-info "store expects (store type pointer value)"
-                    {:expression expression})))
-  (let [[element-type pointer-form value-form] (rest expression)
+  (let [[element-type-form pointer-form]
+        (load-and-store-arguments expression [1 2] "load")
         [state pointer-value pointer-type]
         (compile-expression state environment pointer-form)
-        [state stored-value stored-type]
-        (compile-expression state environment value-form element-type)]
-    (when-not (= :ptr pointer-type)
-      (throw (ex-info (str "store expects a :ptr pointer, got " pointer-type)
-                      {:type pointer-type})))
-    (when-not (= element-type stored-type)
-      (throw (ex-info (str "store expects a " element-type " value, got " stored-type)
-                      {:element-type element-type :value-type stored-type})))
-    (llvm/build-store (:builder state) stored-value pointer-value)
-    [state nil nil]))
+        _ (checked-pointer-type pointer-type "load")
+        element-type (element-type-of element-type-form pointer-type "load")
+        result (llvm/build-load (:builder state)
+                                (llvm/type-for (:context state) element-type)
+                                pointer-value (:arena state) nil)]
+    [state result element-type]))
+
+(defn- compile-store
+  "Compiles (store pointer value) or (store type pointer value) into an
+  llvm store. A store does not produce a value."
+  [state environment expression]
+  (let [arguments (rest expression)]
+    (when-not (#{2 3} (count arguments))
+      (throw (ex-info (str "store expects (store pointer value) or"
+                           " (store type pointer value)")
+                      {:expression expression})))
+    (let [[element-type-form pointer-form value-form]
+          (if (= 2 (count arguments))
+            [nil (first arguments) (second arguments)]
+            arguments)
+          [state pointer-value pointer-type]
+          (compile-expression state environment pointer-form)
+          _ (checked-pointer-type pointer-type "store")
+          element-type (element-type-of element-type-form pointer-type "store")
+          [state stored-value stored-type]
+          (compile-expression state environment value-form element-type)]
+      (when-not (= element-type stored-type)
+        (throw (ex-info (str "store expects a " (pr-str element-type)
+                             " value, got " (pr-str stored-type))
+                        {:element-type element-type :value-type stored-type})))
+      (llvm/build-store (:builder state) stored-value pointer-value)
+      [state nil nil])))
 
 (defn- compile-pointer-add
   "Compiles (pointer-add pointer offset) into a getelementptr. The offset
-  is measured in bytes."
+  is measured in bytes and the result keeps the pointer's type."
   [state environment expression]
   (when-not (= 3 (count expression))
     (throw (ex-info "pointer-add expects (pointer-add pointer offset)"
@@ -1080,30 +1160,22 @@
   (let [[pointer-form offset-form] (rest expression)
         [state pointer-value pointer-type]
         (compile-expression state environment pointer-form)
+        _ (checked-pointer-type pointer-type "pointer-add")
         [state offset-value offset-type]
         (compile-expression state environment offset-form)]
-    (when-not (= :ptr pointer-type)
-      (throw (ex-info (str "pointer-add expects a :ptr pointer, got " pointer-type)
-                      {:type pointer-type})))
-    (when-not (#{:i64 :i32} offset-type)
-      (throw (ex-info (str "pointer-add expects an integer offset, got " offset-type)
+    (when-not (integer-type? offset-type)
+      (throw (ex-info (str "pointer-add expects an integer offset, got "
+                           (pr-str offset-type))
                       {:type offset-type})))
     (let [result (llvm/build-bytes-gep state pointer-value offset-value)]
-      [state result :ptr])))
+      [state result pointer-type])))
 
 (defn element-size
-  "The size in bytes of one buffer element of the given type. The buffer-get
-  and buffer-set macros in clodin.core scale their index with it, so this is
+  "The size in bytes of one value of the given type. The buffer-get and
+  buffer-set macros in clodin.core scale their index with it, so this is
   the one place that says how a type is laid out in a buffer."
   [type]
-  (case type
-    :boolean 1
-    :i64 8
-    :i32 4
-    :f64 8
-    :f32 4
-    :ptr 8
-    (throw (ex-info (str "No buffer element size for type " type) {:type type}))))
+  (types/type-size type))
 
 (deftest test-element-size
   (testing "every buffer element type has a size"
@@ -1113,8 +1185,11 @@
     (is (= 8 (element-size :f64)))
     (is (= 4 (element-size :f32)))
     (is (= 8 (element-size :ptr))))
+  (testing "a pointer element is one word"
+    (is (= 8 (element-size [:f32 :*])))
+    (is (= 8 (element-size [:i64 :* :*]))))
   (testing "a type that cannot be a buffer element is refused"
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No buffer element size"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has no size"
                           (element-size :void)))))
 
 (defn- compile-to-pointer
@@ -1212,10 +1287,102 @@
                  alignment)]
       [state block :ptr])))
 
+(defn- compile-cast
+  "Compiles (cast value type), the explicit conversion between scalar and
+  pointer types. LLVM pointers are opaque, so a pointer to pointer cast
+  renames the type without an instruction; an integer of pointer width and a
+  pointer convert with ptrtoint and inttoptr. Integers widen with a sign
+  extension and narrow with a truncation, a :boolean zero extends, integers
+  and floats convert with sitofp and fptosi, and floats extend or truncate.
+  An integer and a :boolean never convert, because a :boolean is not an
+  integer."
+  [state environment expression]
+  (when-not (= 3 (count expression))
+    (throw (ex-info "cast expects (cast value type)"
+                    {:expression expression})))
+  (let [[value-form target-form] (rest expression)
+        target-type (types/normalize-type target-form)
+        [state value source-type]
+        (compile-expression state environment value-form target-type)]
+    (when-not (types/value-type? target-type)
+      (throw (ex-info (str "cast target is not a value type: "
+                           (pr-str target-type))
+                      {:type target-type})))
+    (let [{:keys [builder context]} state
+          destination (llvm/type-for context target-type)
+          convert (fn [build] [state (build) target-type])
+          unsupported (fn []
+                        (throw (ex-info (str "Cannot cast " (pr-str source-type)
+                                             " to " (pr-str target-type))
+                                        {:source-type source-type
+                                         :target-type target-type})))]
+      (cond
+        (= source-type target-type) [state value target-type]
+
+        (and (types/pointer? source-type) (types/pointer? target-type))
+        [state value target-type]
+
+        (and (types/pointer? source-type) (= :i64 target-type))
+        (convert #(llvm/build-ptrtoint builder value destination (:arena state) nil))
+
+        (and (= :i64 source-type) (types/pointer? target-type))
+        (convert #(llvm/build-inttoptr builder value destination (:arena state) nil))
+
+        (types/pointer? source-type)
+        (unsupported)
+
+        (and (= :boolean source-type) (integer-type? target-type))
+        (convert #(llvm/build-zext builder value destination (:arena state) nil))
+
+        (and (integer-type? source-type) (integer-type? target-type))
+        (convert #(if (= :i64 target-type)
+                    (llvm/build-sext builder value destination (:arena state) nil)
+                    (llvm/build-trunc builder value destination (:arena state) nil)))
+
+        (and (integer-type? source-type) (float-type? target-type))
+        (convert #(llvm/build-sitofp builder value destination (:arena state) nil))
+
+        (and (float-type? source-type) (integer-type? target-type))
+        (convert #(llvm/build-fptosi builder value destination (:arena state) nil))
+
+        (and (float-type? source-type) (float-type? target-type))
+        (convert #(if (= :f64 target-type)
+                    (llvm/build-fpext builder value destination (:arena state) nil)
+                    (llvm/build-fptrunc builder value destination (:arena state) nil)))
+
+        :else (unsupported)))))
+
+(defn- compile-type-size
+  "Compiles (size-of type) or (align-of type) into an :i64 constant. The
+  argument is a type expression, not a value, so it is read at compile
+  time."
+  [state expression form-name measure]
+  (when-not (= 2 (count expression))
+    (throw (ex-info (str form-name " expects one type argument")
+                    {:expression expression})))
+  (let [type (types/normalize-type (second expression))]
+    [state (llvm/const-int-of-type (:context state) :i64 (measure type)) :i64]))
+
+(defn- compile-trap
+  "Compiles (trap), which calls llvm.trap and then marks the block
+  unreachable. The process aborts instead of continuing with a value the
+  program does not have, and a form after a trap is unreachable. It produces
+  no value."
+  [state _environment expression]
+  (when-not (= 1 (count expression))
+    (throw (ex-info "trap expects (trap)" {:expression expression})))
+  (let [{:keys [context module builder arena]} state
+        function-type (llvm/function-type context arena nil [])
+        trap (llvm/get-or-add-function
+              module (llvm/c-string arena "llvm.trap") function-type)]
+    (llvm/build-call builder function-type trap [] arena)
+    (llvm/build-unreachable builder)
+    [(assoc state :terminated? true :result-value nil :return-type nil) nil nil]))
+
 (defn- type-name
   "A readable name for a clodin type. nil means the form produced no value."
   [type]
-  (or type "no value"))
+  (if (nil? type) "no value" (pr-str type)))
 
 (defonce core-loaded
   (atom false))
@@ -1229,37 +1396,44 @@
     (require (symbol names/core-namespace)))
   nil)
 
-(def ^:private scalar-types
-  "The types a pointer-call signature may name. Aggregate types do not exist
-  yet, and :void is only legal as a return type."
-  #{:boolean :i64 :i32 :f64 :f32 :ptr})
-
 (defn- pointer-call-signature
   "Reads the literal signature of a pointer-call: a vector of parameter types
   and a return type, where :void (or nil) means the call produces no value.
 
-  The signature is written at the call site because a :ptr carries no type.
-  LLVM trusts the function type it is given, so a mismatch does not fail at
-  build time, it silently reinterprets values; this checks everything the
-  written form can be checked against."
+  The signature is written at the call site because a function address is a
+  pointer and a pointer value carries no signature. LLVM trusts the function
+  type it is given, so a mismatch does not fail at build time, it silently
+  reinterprets values; this checks everything the written form can be checked
+  against."
   [param-type-forms return-type-form]
   (when-not (vector? param-type-forms)
     (throw (ex-info "pointer-call expects a literal vector of parameter types"
                     {:param-types param-type-forms})))
-  (doseq [param-type param-type-forms]
-    (when-not (contains? scalar-types param-type)
-      (throw (ex-info (str "pointer-call parameter types are "
-                           ":boolean :i64 :i32 :f64 :f32 :ptr, got "
-                           (pr-str param-type))
-                      {:param-type param-type}))))
-  (let [void-return? (or (nil? return-type-form) (= :void return-type-form))]
-    (when-not (or void-return? (contains? scalar-types return-type-form))
-      (throw (ex-info (str "pointer-call return type is "
-                           ":void :boolean :i64 :i32 :f64 :f32 :ptr, got "
-                           (pr-str return-type-form))
-                      {:return-type return-type-form})))
-    {:param-types (vec param-type-forms)
-     :return-type (when-not void-return? return-type-form)}))
+  (let [normalize (fn [type-form kind]
+                    (try
+                      (types/normalize-type type-form)
+                      (catch clojure.lang.ExceptionInfo _error
+                        (throw (ex-info (str "pointer-call " kind
+                                             " is a value type or :void, got "
+                                             (pr-str type-form))
+                                        {kind type-form})))))]
+    (let [param-types (mapv #(normalize % "parameter types are")
+                            param-type-forms)]
+      (doseq [param-type param-types]
+        (when-not (types/value-type? param-type)
+          (throw (ex-info (str "pointer-call parameter types are value types, got "
+                               (pr-str param-type))
+                          {:param-type param-type}))))
+      (let [void-return? (or (nil? return-type-form)
+                             (= :void return-type-form))
+            return-type (when-not void-return?
+                          (normalize return-type-form "return type is"))]
+        (when-not (or void-return? (types/value-type? return-type))
+          (throw (ex-info (str "pointer-call return type is a value type or :void, got "
+                               (pr-str return-type-form))
+                          {:return-type return-type-form})))
+        {:param-types param-types
+         :return-type (when-not void-return? return-type)}))))
 
 (deftest test-pointer-call-signature
   (is (= {:param-types [:ptr :i64] :return-type :i32}
@@ -1294,7 +1468,7 @@
         (pointer-call-signature param-type-forms return-type-form)
         [state pointer-value pointer-type]
         (compile-expression state environment pointer-form)]
-    (when-not (= :ptr pointer-type)
+    (when-not (types/pointer? pointer-type)
       (throw (ex-info (str "pointer-call expects a :ptr function address, got "
                            (type-name pointer-type))
                       {:type pointer-type})))
@@ -1413,25 +1587,43 @@
 (defn- compile-comparison
   "Compiles a binary comparison into an llvm icmp or fcmp instruction.
   The result is a :boolean. Both operands must end up with one type, and a
-  numeric literal follows the type the other operand settles on."
+  numeric literal follows the type the other operand settles on. Pointers
+  compare only with =, also across the typed and untyped spelling, which is
+  how a null check is written; ordering a pointer is refused."
   [state environment operator operand-forms expected-type]
   (when-not (= 2 (count operand-forms))
     (throw (ex-info (str "Comparison " operator " needs exactly 2 operands")
                     {:operator operator})))
   (let [[state values types]
         (compile-unified-operands state environment operand-forms expected-type)
-        distinct-types (distinct types)]
-    (when-not (= 1 (count distinct-types))
-      (throw (ex-info (str "Mixed operand types " (vec distinct-types)
-                           " for comparison " operator)
-                      {:operator operator :types types})))
-    (let [type (first distinct-types)
-          builder (:builder state)
-          arena (:arena state)
-          result (if (float-type? type)
-                   (llvm/build-fcmp builder operator (first values) (second values) arena)
-                   (llvm/build-icmp builder operator (first values) (second values) arena))]
-      [state result :boolean])))
+        pointer-types (filter types/pointer? types)]
+    (if (seq pointer-types)
+      (do
+        (when-not (= 2 (count pointer-types))
+          (throw (ex-info (str "Cannot compare " (type-name (first types))
+                               " with " (type-name (second types)))
+                          {:types types})))
+        (when-not (= '= operator)
+          (throw (ex-info (str "Pointers compare only with =, not " operator)
+                          {:operator operator :types types})))
+        (let [result (llvm/build-icmp (:builder state) operator
+                                      (first values) (second values)
+                                      (:arena state))]
+          [state result :boolean]))
+      (let [distinct-types (distinct types)]
+        (when-not (= 1 (count distinct-types))
+          (throw (ex-info (str "Mixed operand types " (vec distinct-types)
+                               " for comparison " operator)
+                          {:operator operator :types types})))
+        (let [type (first distinct-types)
+              builder (:builder state)
+              arena (:arena state)
+              result (if (float-type? type)
+                       (llvm/build-fcmp builder operator (first values)
+                                        (second values) arena)
+                       (llvm/build-icmp builder operator (first values)
+                                        (second values) arena))]
+          [state result :boolean])))))
 
 (defn- compile-boolean-condition
   "Compiles a branching form's condition and checks that it is a :boolean."
@@ -1566,24 +1758,35 @@
               :return-type nil)
        nil nil])))
 
+(defn- type-form?
+  "True when form is written as a type rather than as an expression: a
+  scalar keyword, :void or a pointer vector. Used to recognize an optional
+  type in a position that could otherwise hold a value."
+  [form]
+  (or (keyword? form)
+      (and (vector? form) (seq form) (= :* (peek form)))))
+
 (defn- validate-ssa-type
-  "Checks that type is one of the scalar SSA types."
+  "Checks that type is a value type an SSA value may have."
   [type expression]
-  (when-not (contains? #{:boolean :i64 :i32 :f64 :f32 :ptr} type)
+  (when-not (types/value-type? type)
     (throw (ex-info (str "Unsupported SSA type: " (pr-str type))
                     {:type type :expression expression})))
   type)
 
 (defn- compile-ssa
   "Compiles (ssa name value) or (ssa name type value) as an immutable SSA
-  definition in the current block. It produces no language value."
+  definition in the current block. It produces no language value. A value
+  form that does not return, such as a trap, defines nothing: the block is
+  already terminated and a phi that names this arm drops the clause."
   [state environment expression expected-type]
   (let [[name explicit-type value-form]
         (cond
           (= 3 (count expression))
           [(second expression) nil (nth expression 2)]
           (= 4 (count expression))
-          [(second expression) (nth expression 2) (nth expression 3)]
+          [(second expression) (types/normalize-type (nth expression 2))
+           (nth expression 3)]
           :else
           (throw (ex-info "ssa expects (ssa name value) or (ssa name type value)"
                           {:expression expression})))]
@@ -1593,21 +1796,25 @@
     (when explicit-type (validate-ssa-type explicit-type expression))
     (let [[state value value-type]
           (compile-expression state environment value-form
-                              (or explicit-type expected-type))
-          type (or explicit-type value-type)]
-      (when-not type
-        (throw (ex-info (str "ssa value for " name " produces no value")
-                        {:expression expression})))
-      (when (and explicit-type (not= explicit-type value-type))
-        (throw (ex-info (str "ssa " name " declares " explicit-type
-                             " but its value has type " value-type)
-                        {:name name :type explicit-type :value-type value-type})))
-      [(assoc state
-              :ssa (assoc (:ssa state) name
-                          {:value value :type type :block (:current-block state)})
-              :result-value nil
-              :return-type nil)
-       nil nil])))
+                              (or explicit-type expected-type))]
+      (if (:terminated? state)
+        [state nil nil]
+        (let [type (or explicit-type value-type)]
+          (when-not type
+            (throw (ex-info (str "ssa value for " name " produces no value")
+                            {:expression expression})))
+          (when (and explicit-type (not= explicit-type value-type))
+            (throw (ex-info (str "ssa " name " declares " (pr-str explicit-type)
+                                 " but its value has type " (pr-str value-type))
+                            {:name name :type explicit-type
+                             :value-type value-type})))
+          [(assoc state
+                  :ssa (assoc (:ssa state) name
+                              {:value value :type type
+                               :block (:current-block state)})
+                  :result-value nil
+                  :return-type nil)
+           nil nil])))))
 
 (defn- compile-phi
   "Compiles a phi as (phi join-label [pred-label value] ...) or
@@ -1616,8 +1823,10 @@
   list both arms even when one of them diverges."
   [state environment expression expected-type]
   (let [[explicit-type join-label clause-forms]
-        (if (keyword? (second expression))
-          [(second expression) (nth expression 2) (drop 3 expression)]
+        (if (and (>= (count expression) 3)
+                 (type-form? (second expression)))
+          [(types/normalize-type (second expression))
+           (nth expression 2) (drop 3 expression)]
           [nil (second expression) (drop 2 expression)])]
     (when-not (symbol? join-label)
       (throw (ex-info (str "phi join label must be a symbol, got "
@@ -1742,6 +1951,12 @@
          (= operator 'to-pointer) (compile-to-pointer state environment expression)
          (= operator 'pointer-call) (compile-pointer-call state environment expression)
          (= operator 'stack-allocate) (compile-stack-allocate state environment expression)
+         (= operator 'cast) (compile-cast state environment expression)
+         (= operator 'size-of) (compile-type-size state expression
+                                                  "size-of" types/type-size)
+         (= operator 'align-of) (compile-type-size state expression
+                                                   "align-of" types/type-alignment)
+         (= operator 'trap) (compile-trap state environment expression)
          (= operator 'let) (compile-let state environment expression true)
          (= operator 'set) (compile-set state environment expression)
          (= operator 'do) (compile-do state environment expression true expected-type)
@@ -1822,7 +2037,7 @@
   with one of these names is reachable only by its qualified name."
   '#{+ - * / < <= > >= = do label goto branch let set load store
      pointer-add to-pointer to-float to-f32 to-i32 to-i64 stack-allocate
-     pointer-call ssa phi})
+     pointer-call ssa phi cast size-of align-of trap})
 
 (def ^:private form-type-rules
   "How form-type types a compiler form whose result type is fixed or comes
@@ -1847,21 +2062,25 @@
     to-f32 :f32
     to-i32 :i32
     to-i64 :i64
-    pointer-add :ptr
+    pointer-add :operand
     to-pointer :ptr
     stack-allocate :ptr
+    size-of :i64
+    align-of :i64
     store nil
     set nil
     label nil
     goto nil
     branch nil
-    ssa nil})
+    ssa nil
+    trap nil})
 
 (def ^:private form-type-specials
   "The compiler forms whose result type form-type reads from the shape of the
   form itself: the element type of a memory access, the body of a let, the
-  sequence of a do, a phi's type and the signature of a pointer call."
-  '#{load let do pointer-call phi})
+  sequence of a do, a phi's type, a cast target and the signature of a
+  pointer call."
+  '#{load let do pointer-call phi cast})
 
 (deftest test-form-type-rules-cover-every-compiler-form
   (is (= compiler-forms
@@ -1914,8 +2133,8 @@
             (body-form-type environment (rest form)))
 
           (= operator 'phi)
-          (let [explicit-type (when (keyword? (second form))
-                                (second form))
+          (let [explicit-type (when (type-form? (second form))
+                                (types/normalize-type (second form)))
                 clauses (if explicit-type
                           (drop 3 form)
                           (drop 2 form))]
@@ -1928,12 +2147,25 @@
                               (:type (get environment value-name))))))
                       clauses)))
 
-          (= operator 'load) (second form)
+          (= operator 'load)
+          (let [arguments (rest form)]
+            (case (count arguments)
+              1 (let [pointer-type (form-type environment (first arguments))]
+                  (when (types/typed-pointer? pointer-type)
+                    (types/pointee-type pointer-type)))
+              2 (types/normalize-type (first arguments))
+              nil))
+
+          (= operator 'cast)
+          (when (= 3 (count form))
+            (types/normalize-type (nth form 2)))
 
           (= operator 'let)
           (let [[_ bindings & inner-body] form
                 environment (reduce (fn [environment [name declared-type _]]
-                                      (assoc environment name {:type declared-type}))
+                                      (assoc environment name
+                                             {:type (types/normalize-type
+                                                     declared-type)}))
                                     environment
                                     (partition 3 bindings))]
             (body-form-type environment inner-body))
@@ -1964,9 +2196,8 @@
       (let [remaining (rest forms)]
         (if (and (seq? form) (= 'ssa (first form)))
           (let [name (second form)
-                explicit-type (when (and (= 4 (count form))
-                                         (keyword? (nth form 2)))
-                                (nth form 2))
+                explicit-type (when (= 4 (count form))
+                                (types/normalize-type (nth form 2)))
                 value-index (if explicit-type 3 2)
                 value-form (nth form value-index nil)
                 type (or explicit-type
@@ -2215,9 +2446,8 @@
               environment
               (if (and (seq? expanded) (= 'ssa (first expanded)))
                 (let [name (second expanded)
-                      explicit-type (when (and (= 4 (count expanded))
-                                               (keyword? (nth expanded 2)))
-                                      (nth expanded 2))
+                      explicit-type (when (= 4 (count expanded))
+                                      (types/normalize-type (nth expanded 2)))
                       value-index (if explicit-type 3 2)
                       value-form (nth expanded value-index nil)
                       type (or explicit-type
@@ -2302,9 +2532,8 @@
                                           value-needed? expected-type))
 
            (= operator 'ssa)
-           (let [explicit-type (when (and (= 4 (count form))
-                                          (keyword? (nth form 2)))
-                                 (nth form 2))
+           (let [explicit-type (when (= 4 (count form))
+                                 (types/normalize-type (nth form 2)))
                  value-index (if explicit-type 3 2)]
              (if (< value-index (count form))
                (let [expanded-value (macroexpand-clodin-form
@@ -2464,7 +2693,9 @@
   (loop [groups (binding-groups bindings) typed [] environment environment]
     (if-let [[name annotated-type value-form] (first groups)]
       (let [value-form (elaborate-form environment value-form)
-            type (or annotated-type (form-type environment value-form))]
+            type (if annotated-type
+                   (types/normalize-type annotated-type)
+                   (form-type environment value-form))]
         (when-not type
           (throw (ex-info (str "Cannot infer the type of the let binding " name
                                ": its initial value " (pr-str value-form)
@@ -3166,7 +3397,7 @@
             (install-globals! @current-jit))
           entry)))))
 
-(defn define-proc!
+(defn- define-proc-1!
   "Defines or redefines a procedure from already parsed parts. The defproc
   macro calls this at macro expansion time; tests call it directly.
 
@@ -3203,9 +3434,15 @@
   (when (some #{:void} param-types)
     (throw (ex-info (str "Procedure " name " cannot take a :void parameter")
                     {:procedure name :param-types (vec param-types)})))
+  (doseq [param-type param-types]
+    (when-not (types/value-type? param-type)
+      (throw (ex-info (str "Procedure " name
+                           " has an unsupported parameter type "
+                           (pr-str param-type))
+                      {:procedure name :param-type param-type}))))
   (when (and explicit-return-type
              (not= :void explicit-return-type)
-             (not (contains? scalar-types explicit-return-type)))
+             (not (types/value-type? explicit-return-type)))
     (throw (ex-info (str "Procedure " name " declares an unsupported return type "
                          (pr-str explicit-return-type))
                     {:procedure name :return-type explicit-return-type})))
@@ -3352,6 +3589,22 @@
                           :callees callees
                           :generation (inc (:generation existing 0)))))))))
   nil)
+
+(defn define-proc!
+  "Defines or redefines a procedure from already parsed parts. The defproc
+  macro calls this at macro expansion time; tests call it directly.
+
+  The parameter and return types are normalized here, so [:f32 :* :*] and
+  [[:f32 :*] :*] name the same overload. define-proc-1! does the work and
+  documents the rest."
+  [namespace name param-names param-types body-forms explicit-return-type
+   static? & [private?]]
+  (define-proc-1! namespace name param-names
+    (mapv types/normalize-or-form param-types)
+    body-forms
+    (when explicit-return-type
+      (types/normalize-or-form explicit-return-type))
+    static? (boolean private?)))
 
 (defn reset-module!
   "Disposes the JIT, drops every stub, body, handle and global, and rebuilds
@@ -3531,11 +3784,14 @@
 
 (defn- clojure-argument-score
   "A score for value against param-type, or nil when it cannot be coerced.
-  An exact type match wins over a widening integer or float match."
+  An exact type match wins over a widening integer or float match. A
+  MemorySegment or nil is an address, so it matches any pointer parameter,
+  typed or untyped."
   [value param-type]
   (let [value-type (clojure-argument-type value)]
     (cond
       (= value-type param-type) 2
+      (and (= :ptr value-type) (types/pointer? param-type)) 2
       (and (#{:i64 :i32} value-type)
            (#{:i64 :i32} param-type)) 1
       (and (#{:f64 :f32} value-type)
@@ -4043,7 +4299,7 @@
   (let [param-pairs (partition 2 params)
         param-names (mapv first param-pairs)
         param-types (mapv second param-pairs)
-        explicit-return-type (when (keyword? (first body)) (first body))
+        explicit-return-type (when (type-form? (first body)) (first body))
         body-forms (if explicit-return-type (next body) body)]
     (define-proc! namespace (str name) param-names param-types body-forms
       explicit-return-type

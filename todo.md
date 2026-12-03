@@ -109,6 +109,58 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
   address is not stable across body modules. The latter does not matter before
   procedure-address support exists, but it constrains that feature.
 
+## Aggregate layer: removing raw pointers from the spring layout
+
+`examples.clodin-spring-layout` takes its buffers from a Clojure arena as an
+address and spells the interleaved stride and the CSR geometry at every
+access. Typed pointers `[T :*]`, `cast`, `size-of`/`align-of` and `trap` are
+implemented, so what remains is the aggregate layer, in this order. Each
+step is usable on its own.
+
+- [ ] Structs: declaration with C layout, literals, field reads and
+      `set-field`.
+
+  What removes the interleaved `2*node` / `2*node+1` positions and the
+  separate `offsets` plus `indices` pointers. Needs size and alignment to
+  recurse into fields, an LLVM struct type with a stable field order, and a
+  decision about struct values at the JVM boundary.
+
+- [ ] `to-slice`, the base-library `Slice` generic struct and checked
+      `slice-get`/`slice-set`.
+
+  This is what replaces a `(pointer, count)` parameter pair: a slice carries
+  its own length and a failed check traps. The two-argument
+  `(to-slice pointer length)` is the bridge from an arena pointer; the
+  one-argument form needs fixed arrays. It is enough on its own to remove raw
+  pointers from the physics before structs exist: keep `x` and `y` in two
+  `[Slice :f32]` buffers instead of interleaving them.
+
+- [ ] Generic procedures and generic structs.
+
+  `Slice` is `[Slice :T]` and `slice-get`/`slice-set` are generic, so the
+  final spelling needs `:T`/`:N` parameters, unification at the call site and
+  one specialization per binding. Until then a `slice-get`/`slice-set` macro
+  over a typed pointer is a working intermediate.
+
+- [ ] Struct layout metadata for the JVM glue.
+
+  Export size, alignment and field offsets so Clojure can build a slice
+  header or a struct `ValueLayout`, and teach `value-layout` and
+  `function-descriptor` about struct signatures. Without it the FFI seam
+  still writes `{pointer,length}` by hand and `read-positions`/
+  `write-positions!` keep their manual strides.
+
+- [ ] `shape` and `interface` from clodin-example.clj, if polymorphism over
+      `Slice` and `DynamicArray` is wanted.
+
+  Not part of design.md's core. A concrete `Slice` carries the physics loop,
+  so this is a language-surface question, not a blocker.
+
+`slice-set` writes a whole element, so a `Position` is read, updated and
+written back unless general field pointers or `offset-of` land first. Fixed
+arrays, `DynamicArray`, `assert` and the `pointer` form are not needed for
+this rewrite.
+
 ## Correctness gaps
 
 - [ ] Give raw memory access explicit alignment rules.

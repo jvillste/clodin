@@ -613,7 +613,7 @@
                             '[(abs value)] nil false))))
 
   (testing "a buffer type with no element size is refused while expanding"
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No buffer element size"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has no size"
                           (compiler/define-proc! "clodin.compiler-test"
                             "buffer-get-void" ['pointer] [:ptr]
                             '[(buffer-get pointer :void 0)]
@@ -1956,3 +1956,209 @@
       (is (= (print/writer-address) (writer-address)))
       (finally
         (compiler/set-build-mode! :monolithic)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Typed pointers, cast, size-of, align-of and trap
+;;; ---------------------------------------------------------------------------
+
+(defproc typed-load [pointer [:i64 :*]]
+  (load pointer))
+
+(defproc typed-store-and-load [pointer [:i64 :*] value :i64]
+  (store pointer value)
+  (load pointer))
+
+(defproc typed-second-address [pointer [:i64 :*]]
+  (pointer-add pointer 8))
+
+(defproc typed-second-value [pointer [:i64 :*]]
+  (load (pointer-add pointer 8)))
+
+(defproc typed-f32-pair-sum [pointer [:f32 :*] first-value :f32 second-value :f32]
+  (buffer-set pointer 0 first-value)
+  (buffer-set pointer 1 second-value)
+  (+ (buffer-get pointer 0) (buffer-get pointer 1)))
+
+(defproc typed-pointer-to-pointer [pointer [[:i64 :*] :*]]
+  (typed-load (load pointer)))
+
+(defproc untyped-buffer-still-needs-its-type [pointer :ptr]
+  (buffer-get pointer :i64 0))
+
+(defproc choose-pointer [flag :boolean first-pointer [:i64 :*]
+                         second-pointer [:i64 :*]]
+  (if flag first-pointer second-pointer))
+
+(deftest test-typed-pointers
+  (let [arena (Arena/ofShared)
+        pointer (.allocate arena 16)]
+    (try
+      (testing "a typed pointer carries the element type of a load and store"
+        (is (= 42 (typed-store-and-load pointer 42)))
+        (is (= 42 (typed-load pointer))))
+      (testing "pointer-add keeps the pointer type"
+        (is (= (+ (.address pointer) 8) (.address (typed-second-address pointer))))
+        (is (= 7 (typed-store-and-load (typed-second-address pointer) 7)))
+        (is (= 7 (typed-second-value pointer))))
+      (testing "an untyped :ptr still takes the element type"
+        (is (= 42 (untyped-buffer-still-needs-its-type pointer))))
+      (testing "an if in value position merges two typed pointers with a phi"
+        (is (= (.address pointer)
+               (.address (choose-pointer true pointer (typed-second-address pointer)))))
+        (is (= (.address (typed-second-address pointer))
+               (.address (choose-pointer false pointer (typed-second-address pointer))))))
+      (testing "buffer-get and buffer-set read the element type from the pointer"
+        (is (= 1.5 (typed-f32-pair-sum pointer 0.5 1.0))))
+      (finally
+        (.close arena)))))
+
+(deftest test-pointer-to-pointer
+  (let [arena (Arena/ofShared)
+        inner (.allocate arena 8)
+        outer (.allocate arena 8)]
+    (try
+      (.setAtIndex inner ValueLayout/JAVA_LONG 0 99)
+      (.set outer ValueLayout/ADDRESS 0 inner)
+      (is (= 99 (typed-pointer-to-pointer outer)))
+      (finally
+        (.close arena)))))
+
+(defproc cast-to-i32 [value :i64]
+  (cast value :i32))
+
+(defproc cast-to-i64 [value :i32]
+  (cast value :i64))
+
+(defproc cast-to-f64 [value :i64]
+  (cast value :f64))
+
+(defproc cast-f64-to-i32 [value :f64]
+  (cast value :i32))
+
+(defproc cast-to-f32 [value :f64]
+  (cast value :f32))
+
+(defproc cast-to-float [value :f32]
+  (cast value :f64))
+
+(defproc cast-pointer-to-integer [pointer :ptr]
+  (cast pointer :i64))
+
+(defproc cast-integer-to-pointer [address :i64]
+  (cast address [:i64 :*]))
+
+(defproc cast-pointer-to-pointer [pointer :ptr]
+  (cast pointer [:f64 :*]))
+
+(deftest test-cast
+  (testing "integers truncate and sign extend"
+    (is (= 1 (cast-to-i32 4294967297)))
+    (is (= -5 (cast-to-i64 -5))))
+  (testing "integers and floats convert in both directions"
+    (is (= 42.0 (cast-to-f64 42)))
+    (is (= 3 (cast-f64-to-i32 3.9)))
+    (is (= -3 (cast-f64-to-i32 -3.9))))
+  (testing "floats extend and truncate"
+    (is (instance? Float (cast-to-f32 0.5)))
+    (is (= 0.5 (double (cast-to-f32 0.5))))
+    (is (= 0.5 (cast-to-float (float 0.5)))))
+  (testing "a pointer converts to an integer of pointer width and back"
+    (let [arena (Arena/ofShared)
+          pointer (.allocate arena 8)]
+      (try
+        (let [address (cast-pointer-to-integer pointer)]
+          (is (= (.address pointer) address))
+          (is (= address (.address (cast-integer-to-pointer address)))))
+        (testing "a pointer to pointer cast renames the type without moving it"
+          (is (= (.address pointer) (.address (cast-pointer-to-pointer pointer)))))
+        (finally
+          (.close arena)))))
+  (testing "a pointer does not narrow to a 32 bit integer"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot cast"
+                          (compiler/define-proc! "clodin.compiler" "bad-narrow-cast"
+                            ['pointer] [:ptr]
+                            '[(cast pointer :i32)] nil false)))))
+
+(deftest test-pointer-operators-are-refused
+  (testing "pointer arithmetic is not integer arithmetic"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Arithmetic needs numeric operands"
+                          (compiler/define-proc! "clodin.compiler" "pointer-sum"
+                            ['pointer] [:ptr]
+                            '[(+ pointer pointer)] nil false)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Mixed operand types"
+                          (compiler/define-proc! "clodin.compiler" "pointer-and-integer"
+                            ['pointer] [:ptr]
+                            '[(+ pointer 8)] nil false))))
+  (testing "pointers compare only for equality"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"Pointers compare only with ="
+                          (compiler/define-proc! "clodin.compiler" "pointer-order"
+                            ['pointer] [:ptr]
+                            '[(< pointer pointer)] nil false)))))
+
+(deftest test-typed-pointer-signature-errors
+  (testing "a load through a typed pointer checks the written element type"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"accesses"
+                          (compiler/define-proc! "clodin.compiler" "mismatched-load"
+                            ['pointer] [[:i64 :*]]
+                            '[(load :f32 pointer)] nil false))))
+  (testing "an untyped pointer needs the element type written out"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"needs the element type"
+                          (compiler/define-proc! "clodin.compiler" "untyped-load"
+                            ['pointer] [:ptr]
+                            '[(load pointer)] nil false)))))
+
+(defproc size-of-i64 []
+  (size-of :i64))
+
+(defproc size-of-typed-pointer []
+  (size-of [:f32 :*]))
+
+(defproc alignment-of-f32 []
+  (align-of :f32))
+
+(defproc alignment-of-pointer []
+  (align-of [:i64 :*]))
+
+(deftest test-size-and-alignment
+  (is (= 8 (size-of-i64)))
+  (is (= 8 (size-of-typed-pointer)))
+  (is (= 4 (alignment-of-f32)))
+  (is (= 8 (alignment-of-pointer))))
+
+(defproc trap-unless-flag [flag :boolean value :i64]
+  (if flag value (trap)))
+
+(defproc trap-only []
+  (trap))
+
+(deftest test-trap
+  (testing "the reaching arm produces the value"
+    (is (= 7 (trap-unless-flag true 7))))
+  (testing "trap terminates the block with llvm.trap"
+    (let [ir ((requiring-resolve 'clodin.inspect/llvm-ir) "trap-only")]
+      (is (string/includes? ir "llvm.trap"))
+      (is (string/includes? ir "unreachable")))))
+
+(deftest test-typed-pointer-global
+  (try
+    (compiler/define-var! "clodin.compiler" "typed-pointer-global" [:i64 :*] nil)
+    (compiler/define-proc! "clodin.compiler" "typed-pointer-global-null" [] []
+      '[(= typed-pointer-global (to-pointer 0))] nil false)
+    (is (true? (compiler/invoke-procedure "typed-pointer-global-null" [])))
+    (let [arena (Arena/ofShared)
+          pointer (.allocate arena 8)]
+      (try
+        (globals/reset-value! "clodin.compiler/typed-pointer-global" pointer)
+        (is (false? (compiler/invoke-procedure "typed-pointer-global-null" [])))
+        (is (= pointer (globals/read-value "clodin.compiler/typed-pointer-global")))
+        (finally
+          (.close arena))))
+    (finally
+      (swap! globals/registry dissoc "clodin.compiler/typed-pointer-global")
+      (swap! compiler/procedure-registry dissoc
+             "clodin.compiler/typed-pointer-global-null")
+      (swap! compiler/procedure-handles dissoc
+             "clodin.compiler/typed-pointer-global-null"))))

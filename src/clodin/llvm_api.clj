@@ -42,16 +42,24 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn type-for
-  "Returns the LLVMTypeRef for a clodin type in the given context."
+  "Returns the LLVMTypeRef for a clodin type in the given context. Every
+  pointer, typed or untyped, is the opaque pointer type: the pointee is a
+  compiler fact that types the accesses, not part of the generated code."
   ^MemorySegment [^MemorySegment context type]
-  (case type
-    :boolean (LLVM/LLVMInt1TypeInContext context)
-    :i64 (LLVM/LLVMInt64TypeInContext context)
-    :i32 (LLVM/LLVMInt32TypeInContext context)
-    :f64 (LLVM/LLVMDoubleTypeInContext context)
-    :f32 (LLVM/LLVMFloatTypeInContext context)
-    :ptr (LLVM/LLVMPointerTypeInContext context 0)
-    (throw (ex-info (str "Unsupported clodin type: " type) {:type type}))))
+  (cond
+    (and (vector? type) (seq type) (= :* (peek type)))
+    (LLVM/LLVMPointerTypeInContext context 0)
+
+    :else
+    (case type
+      :boolean (LLVM/LLVMInt1TypeInContext context)
+      :i64 (LLVM/LLVMInt64TypeInContext context)
+      :i32 (LLVM/LLVMInt32TypeInContext context)
+      :f64 (LLVM/LLVMDoubleTypeInContext context)
+      :f32 (LLVM/LLVMFloatTypeInContext context)
+      :ptr (LLVM/LLVMPointerTypeInContext context 0)
+      (throw (ex-info (str "Unsupported clodin type: " (pr-str type))
+                      {:type type})))))
 
 (defn void-type
   ^MemorySegment [^MemorySegment context]
@@ -360,6 +368,19 @@
   ^MemorySegment [^MemorySegment builder ^MemorySegment value
                   ^MemorySegment dest-type ^Arena arena ^String name]
   (LLVM/LLVMBuildIntToPtr builder value dest-type (name-token builder arena name)))
+
+(defn build-ptrtoint
+  "Converts a pointer value to an integer of pointer width."
+  ^MemorySegment [^MemorySegment builder ^MemorySegment value
+                  ^MemorySegment dest-type ^Arena arena ^String name]
+  (LLVM/LLVMBuildPtrToInt builder value dest-type (name-token builder arena name)))
+
+(defn build-fptosi
+  "Converts a floating point value to a signed integer, truncating toward
+  zero."
+  ^MemorySegment [^MemorySegment builder ^MemorySegment value
+                  ^MemorySegment dest-type ^Arena arena ^String name]
+  (LLVM/LLVMBuildFPToSI builder value dest-type (name-token builder arena name)))
 
 (defn- bytes-gep
   "Builds getelementptr with a byte offset, matching the text IR getelementptr inbounds i8, ptr P, T O."

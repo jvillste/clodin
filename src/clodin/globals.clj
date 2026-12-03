@@ -19,23 +19,27 @@
   Native code still sees an i1 after the load and converts on the store."
   (:require [clodin.llvm-api :as llvm]
             [clodin.names :as names]
+            [clodin.types :as types]
             [clojure.string :as string])
   (:import (clojure.lang IAtom2 IDeref IPersistentVector)
            (java.lang.foreign Arena MemorySegment ValueLayout)
            (java.lang.invoke MethodHandle VarHandle$AccessMode)))
 
-(def ^:private supported-types #{:i64 :i32 :f64 :f32 :boolean :ptr})
-
 (defn supported-type?
+  "True when a global may have the type: a scalar or any pointer."
   [type]
-  (contains? supported-types type))
+  (types/value-type? type))
 
 (defn storage-type
   "The clodin type used for the global's storage slot. Every type but
   :boolean is stored as itself; :boolean becomes :i32 so that atomic
-  accesses are possible."
+  accesses are possible, and a typed pointer is stored as the one word
+  :ptr."
   [type]
-  (if (= :boolean type) :i32 type))
+  (cond
+    (= :boolean type) :i32
+    (types/pointer? type) :ptr
+    :else type))
 
 (defn storage-size
   "The size in bytes of a global's storage slot."
@@ -98,30 +102,32 @@
 (defn- check-value!
   "Throws unless value can be stored in a global of the given type."
   [name type value]
-  (case type
-    (:i64 :i32) (when-not (integer? value)
-                  (throw (ex-info (str "Global " name " of type " type
-                                       " needs an integer initial value, got "
-                                       (some-> value class .getName))
-                                  {:name name :type type :value value})))
-    (:f64 :f32) (when-not (number? value)
-                  (throw (ex-info (str "Global " name " of type " type
-                                       " needs a numeric initial value, got "
-                                       (some-> value class .getName))
-                                  {:name name :type type :value value})))
-    :boolean (when-not (or (boolean? value)
-                           (and (integer? value) (or (zero? value) (= 1 value))))
-               (throw (ex-info (str "Global " name
-                                    " of type :boolean needs true, false, 0 or 1, got "
-                                    value)
-                               {:name name :type type :value value})))
-    :ptr (when-not (nil? value)
-           (throw (ex-info (str "Global " name
-                                " of type :ptr can only start as nil; reset! it"
-                                " to a MemorySegment or an integer address later")
-                           {:name name :type type :value value})))
-    (throw (ex-info (str "Unsupported global type: " type)
-                    {:name name :type type}))))
+  (if (types/pointer? type)
+    (when-not (nil? value)
+      (throw (ex-info (str "Global " name " of type " (pr-str type)
+                           " can only start as nil; reset! it to a MemorySegment"
+                           " or an integer address later")
+                      {:name name :type type :value value})))
+    (case type
+      (:i64 :i32) (when-not (integer? value)
+                    (throw (ex-info (str "Global " name " of type " type
+                                         " needs an integer initial value, got "
+                                         (some-> value class .getName))
+                                    {:name name :type type :value value})))
+      (:f64 :f32) (when-not (number? value)
+                    (throw (ex-info (str "Global " name " of type " type
+                                         " needs a numeric initial value, got "
+                                         (some-> value class .getName))
+                                    {:name name :type type :value value})))
+      :boolean (when-not (or (boolean? value)
+                             (and (integer? value)
+                                  (or (zero? value) (= 1 value))))
+                 (throw (ex-info (str "Global " name
+                                      " of type :boolean needs true, false, 0 or 1, got "
+                                      value)
+                                 {:name name :type type :value value})))
+      (throw (ex-info (str "Unsupported global type: " type)
+                      {:name name :type type})))))
 
 (defn- coerce-initial-value
   [type initial-value]
@@ -142,6 +148,7 @@
   handled."
   [namespace name type initial-value]
   (let [name (str name)
+        type (types/normalize-or-form type)
         qualified (names/qualified-name namespace name)]
     (names/valid-short-name! "Global" name)
     (when-not (supported-type? type)
@@ -272,48 +279,54 @@
   (.invokeWithArguments handle (object-array arguments)))
 
 (defn to-storage
-  "Converts a Clojure value into the raw Java value the VarHandle stores."
+  "Converts a Clojure value into the raw Java value the VarHandle stores.
+  A typed pointer stores the same word as :ptr."
   [type value]
-  (case type
-    :boolean (int (if value 1 0))
-    :i64 (long (if (number? value)
-                 (long value)
-                 (throw (ex-info (str "Expected an integer for :i64, got " value)
-                                 {:type type :value value}))))
-    :i32 (int (if (number? value)
-                (long value)
-                (throw (ex-info (str "Expected an integer for :i32, got " value)
-                                {:type type :value value}))))
-    :f64 (double (if (number? value)
-                   value
-                   (throw (ex-info (str "Expected a number for :f64, got " value)
+  (if (types/pointer? type)
+    (cond
+      (instance? MemorySegment value) value
+      (nil? value) (MemorySegment/ofAddress 0)
+      (integer? value) (MemorySegment/ofAddress (long value))
+      :else (throw (ex-info (str "Expected a MemorySegment, nil or an integer address"
+                                 " for " (pr-str type) ", got "
+                                 (some-> value class .getName))
+                            {:type type :value value})))
+    (case type
+      :boolean (int (if value 1 0))
+      :i64 (long (if (number? value)
+                   (long value)
+                   (throw (ex-info (str "Expected an integer for :i64, got " value)
                                    {:type type :value value}))))
-    :f32 (float (if (number? value)
-                  value
-                  (throw (ex-info (str "Expected a number for :f32, got " value)
+      :i32 (int (if (number? value)
+                  (long value)
+                  (throw (ex-info (str "Expected an integer for :i32, got " value)
                                   {:type type :value value}))))
-    :ptr (cond
-           (instance? MemorySegment value) value
-           (nil? value) (MemorySegment/ofAddress 0)
-           (integer? value) (MemorySegment/ofAddress (long value))
-           :else (throw (ex-info (str "Expected a MemorySegment, nil or an integer address"
-                                      " for :ptr, got " (some-> value class .getName))
-                                 {:type type :value value})))
-    (throw (ex-info (str "Unsupported global type: " type) {:type type}))))
+      :f64 (double (if (number? value)
+                     value
+                     (throw (ex-info (str "Expected a number for :f64, got " value)
+                                     {:type type :value value}))))
+      :f32 (float (if (number? value)
+                    value
+                    (throw (ex-info (str "Expected a number for :f32, got " value)
+                                    {:type type :value value}))))
+      (throw (ex-info (str "Unsupported global type: " type) {:type type})))))
 
 (defn from-storage
-  "Converts a raw Java value read from the storage slot into a Clojure value."
+  "Converts a raw Java value read from the storage slot into a Clojure value.
+  A typed pointer reads back the same address word as :ptr."
   [type value]
-  (case type
-    :boolean (not (zero? (int value)))
-    :i64 (long value)
-    :i32 (int value)
-    :f64 (double value)
-    :f32 (float value)
-    :ptr (let [^MemorySegment segment value]
-           (when-not (zero? (.address segment))
-             segment))
-    (throw (ex-info (str "Unsupported global type: " type) {:type type}))))
+  (if (types/pointer? type)
+    (let [^MemorySegment segment value]
+      (when-not (zero? (.address segment))
+        segment))
+    (case type
+      :boolean (not (zero? (int value)))
+      :i64 (long value)
+      :i32 (int value)
+      :f64 (double value)
+      :f32 (float value)
+      (throw (ex-info (str "Unsupported global type: " type)
+                      {:type type})))))
 
 ;; Set by clodin.compiler to a thunk that builds the JIT and installs global
 ;; storage if it is missing. The JVM side calls it lazily on the first access,
