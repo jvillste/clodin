@@ -1,17 +1,13 @@
 ;; Formatting rules for cljfmt, which clj-paren-repair runs after fixing
-;; delimiters. cljfmt's built in rules cover every def* form, so the clodin
-;; forms that do not start with def need one here: their body is indented two
-;; columns from the opening paren, the same :inner 0 rule clojure-mode is told
-;; to use for them.
+;; delimiters. cljfmt's built in rules cover every def* form, so defproc and
+;; defvar need nothing; macro is the only clodin definition form that does not
+;; start with def, and without a rule here its body would be indented as a
+;; function call's arguments instead of two columns in.
 ;;
 ;; :extra-indents is merged onto the built in rules, while :indents would
 ;; replace them and lose defn, let, if and the rest.
 ;;
 ;; Consecutive blank lines are kept: the test files use two of them to
 ;; separate sections.
-{:extra-indents {macro [[:inner 0]]
-                 procedure [[:inner 0]]
-                 struct [[:inner 0]]
-                 shape [[:inner 0]]
-                 interface [[:inner 0]]}
+{:extra-indents {macro [[:inner 0]]}
  :remove-consecutive-blank-lines? false}
