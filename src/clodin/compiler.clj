@@ -1818,6 +1818,50 @@
                       {:label label :form form-name})))
     (:block entry)))
 
+(defn- ensure-label-block
+  "Returns [state block] for label, creating and appending the block when
+  it is first referenced by a forward branch."
+  [state label]
+  (let [{:keys [context function arena labels]} state
+        existing (get labels label)
+        block (or (:block existing)
+                  (llvm/new-block context arena (str "label." label)))]
+    (when-not existing
+      (llvm/append-block function block))
+    [(assoc state :labels
+            (assoc labels label
+                   {:block block
+                    :defined? (boolean (:defined? existing))}))
+     block]))
+
+(defn- compile-branch
+  "Compiles (branch condition then-label else-label) as a conditional
+  branch to two labels. It is a statement and marks the current block
+  terminated."
+  [state environment expression]
+  (when-not (= 4 (count expression))
+    (throw (ex-info "branch expects (branch condition then-label else-label)"
+                    {:expression expression})))
+  (let [condition-form (second expression)
+        then-label (nth expression 2)
+        else-label (nth expression 3)]
+    (when-not (symbol? then-label)
+      (throw (ex-info "branch then label must be a symbol"
+                      {:expression expression})))
+    (when-not (symbol? else-label)
+      (throw (ex-info "branch else label must be a symbol"
+                      {:expression expression})))
+    (let [[state condition-value]
+          (compile-boolean-condition state environment condition-form "branch")
+          [state then-block] (ensure-label-block state then-label)
+          [state else-block] (ensure-label-block state else-label)]
+      (llvm/build-cond-br (:builder state) condition-value then-block else-block)
+      [(assoc state
+              :terminated? true
+              :result-value nil
+              :return-type nil)
+       nil nil])))
+
 (defn- validate-ssa-type
   "Checks that type is one of the scalar SSA types."
   [type expression]
@@ -2033,6 +2077,7 @@
          (= operator 'do) (compile-do state environment expression true expected-type)
          (= operator 'label) (compile-label state environment expression)
          (= operator 'goto) (compile-goto state environment expression)
+         (= operator 'branch) (compile-branch state environment expression)
          (= operator 'ssa) (compile-ssa state environment expression expected-type)
          (= operator 'phi) (compile-phi state environment expression expected-type)
          :else (compile-call state environment operator (rest expression))))
@@ -2106,7 +2151,7 @@
   "The names the compiler lowers itself. A definition may shadow one, because
   an unqualified reference always means the form, so a procedure or global
   with one of these names is reachable only by its qualified name."
-  '#{+ - * / < <= > >= = if when do label goto let set load store
+  '#{+ - * / < <= > >= = if when do label goto branch let set load store
      pointer-add buffer-get buffer-set to-pointer to-float to-f32 to-i32
      to-i64 sqrt abs print println stack-allocate pointer-call ssa phi})
 
@@ -2146,6 +2191,7 @@
     when nil
     label nil
     goto nil
+    branch nil
     ssa nil})
 
 (def ^:private form-type-specials

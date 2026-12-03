@@ -318,9 +318,7 @@
         else-value (gensym "ssa-if-else-value")
         type-args (if expected-type [expected-type] [])]
     `(do
-       (if ~condition
-         (~'goto ~then-label)
-         (~'goto ~else-label))
+       (~'branch ~condition ~then-label ~else-label)
        (~'label ~then-label)
        (~'ssa ~then-value ~@type-args ~then)
        (~'goto ~join-label)
