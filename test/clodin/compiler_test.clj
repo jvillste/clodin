@@ -233,6 +233,18 @@
 (defproc max-int [a :i64 b :i64]
   (max a b))
 
+;; A variable followed by a literal: the literal has to adopt the parameter
+;; type, and the other overloads must score nil instead of failing on it.
+(defproc clamp-to-32 [value :i64]
+  (min value 32))
+
+(defproc clamp-in-a-let [value :i64]
+  (let [clamped (min value 32)]
+    clamped))
+
+(defproc clamp-to-f32-limit [value :f32]
+  (min value 1.5))
+
 ;; An intrinsic is declared and called like any other external function.
 ;; LLVM recognizes the llvm.-prefixed name and lowers the call.
 (extern llvm.minnum.f64 [:f64 :f64] :f64)
@@ -481,6 +493,13 @@
     (is (= 9.0 (max-three 1.0 9.0 3.0)))
     (is (= 3 (min-int 7 3)))
     (is (= 8 (max-int 8 2))))
+
+  (testing "an overload takes a literal after a variable"
+    (is (= 32 (clamp-to-32 100)))
+    (is (= 10 (clamp-to-32 10)))
+    (is (= 32 (clamp-in-a-let 100)))
+    (is (= 1.5 (clamp-to-f32-limit 4.0)))
+    (is (= 1.0 (clamp-to-f32-limit 1.0))))
 
   (testing "an intrinsic is an ordinary extern declaration"
     (is (= 2.0 (intrinsic-min-f64 5.0 2.0)))

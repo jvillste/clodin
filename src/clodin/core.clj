@@ -11,9 +11,8 @@
 
   The public procedures are not, is-null, sqrt, abs and the generated min and
   max overloads. Everything else here is a defproc- helper that a macro above
-  lowers to: the print procedures and min-i64. Another namespace cannot name
-  one, so the public names are the language and the rest are implementation
-  details.
+  lowers to: the print procedures. Another namespace cannot name one, so the
+  public names are the language and the rest are implementation details.
 
   The file is written bottom up: the first procedures use only the few forms
   the compiler provides, and later ones build on the procedures above them.
@@ -142,30 +141,6 @@
     (- 0 value)
     value))
 
-(defproc- min-i64 [a :i64 b :i64]
-  (llvm.smin.i64 a b))
-
-(defproc- max-i64 [a :i64 b :i64]
-  (llvm.smax.i64 a b))
-
-(defproc- min-i32 [a :i32 b :i32]
-  (llvm.smin.i32 a b))
-
-(defproc- max-i32 [a :i32 b :i32]
-  (llvm.smax.i32 a b))
-
-(defproc- min-f64 [a :f64 b :f64]
-  (llvm.minnum.f64 a b))
-
-(defproc- max-f64 [a :f64 b :f64]
-  (llvm.maxnum.f64 a b))
-
-(defproc- min-f32 [a :f32 b :f32]
-  (llvm.minnum.f32 a b))
-
-(defproc- max-f32 [a :f32 b :f32]
-  (llvm.maxnum.f32 a b))
-
 ;; min and max are generated because their only difference is the intrinsic
 ;; and the chain length. The macro expands to an ordinary top-level do block,
 ;; so every generated definition is a normal clodin procedure.
@@ -247,17 +222,17 @@
 (defproc- print-i64 [value :i64] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%ld" value)]
-    (print-bytes scratch (min-i64 (to-i64 length) 32))))
+    (print-bytes scratch (min (to-i64 length) 32))))
 
 (defproc- print-i32 [value :i32] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%d" value)]
-    (print-bytes scratch (min-i64 (to-i64 length) 32))))
+    (print-bytes scratch (min (to-i64 length) 32))))
 
 (defproc- print-f64 [value :f64] :void
   (let [scratch :ptr (stack-allocate 32 16)
         length :i32 (snprintf scratch 32 "%g" value)]
-    (print-bytes scratch (min-i64 (to-i64 length) 32))))
+    (print-bytes scratch (min (to-i64 length) 32))))
 
 (defproc- print-f32 [value :f32] :void
   (print-f64 (to-float value)))

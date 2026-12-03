@@ -1994,23 +1994,43 @@
   "A score for entry against the argument forms, or nil when they cannot
   match. Non literal arguments have to have exactly the parameter type. A
   literal is allowed to adopt a parameter type it fits, and the default type
-  of the literal breaks ties between several fitting overloads."
+  of the literal breaks ties between several fitting overloads.
+
+  One argument that does not match makes the whole entry score nil, so the
+  reduce stops scoring instead of adding to nil: (min value 32) fails the
+  :i32 entry on value and must not then score its literal."
   [environment entry argument-forms]
   (when (= (count argument-forms) (count (:param-types entry)))
     (reduce (fn [score [argument-form param-type]]
-              (cond
-                (adaptable-literal? argument-form)
-                (when (literal-fits? argument-form param-type)
-                  (+ score (if (= (literal-default-type argument-form)
-                                  param-type)
-                             1
-                             0)))
+              (when (some? score)
+                (cond
+                  (adaptable-literal? argument-form)
+                  (when (literal-fits? argument-form param-type)
+                    (+ score (if (= (literal-default-type argument-form)
+                                    param-type)
+                               1
+                               0)))
 
-                :else
-                (when (= (form-type environment argument-form) param-type)
-                  (+ score 2))))
+                  :else
+                  (when (= (form-type environment argument-form) param-type)
+                    (+ score 2)))))
             0
             (map vector argument-forms (:param-types entry)))))
+
+(deftest test-overload-score
+  (let [environment {'narrow {:type :i32}
+                     'integer {:type :i64}}
+        narrow-pair {:param-types [:i32 :i32]}
+        integer-pair {:param-types [:i64 :i64]}]
+    (testing "a matching argument scores two and a literal adds its tie break"
+      (is (= 2 (overload-score environment narrow-pair '[narrow 2])))
+      (is (= 3 (overload-score environment integer-pair '[integer 2]))))
+    (testing "an argument that does not match makes the entry score nil"
+      (is (nil? (overload-score environment narrow-pair '[integer 2])))
+      (is (nil? (overload-score environment narrow-pair '[narrow 2.0])))
+      (is (nil? (overload-score environment narrow-pair '[integer 2.0]))))
+    (testing "a different arity does not score at all"
+      (is (nil? (overload-score environment {:param-types [:i64]} '[integer 2]))))))
 
 (defn- resolve-overload-for-forms
   "Selects the overload of qualified-name that matches argument-forms.
