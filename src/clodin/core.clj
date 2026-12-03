@@ -7,14 +7,13 @@
   that namespace. A procedure here is ordinary clodin code, so it is
   compiled, reloaded and linked like any other. A macro here is a derived
   form: if, when and while lower control flow to branch, label, goto, ssa
-  and phi, sqrt and abs dispatch on the operand type, and buffer-get and
-  buffer-set scale an index by the element size.
+  and phi, and buffer-get and buffer-set scale an index by the element size.
 
-  Only not, is-null and the generated min and max overloads are public
-  procedures. Everything else here is a defproc- helper that the macros above
-  lower to: sqrt-f64 and abs-i64, the print procedures and min-i64. Another
-  namespace cannot name one, so the public names are the language and the
-  rest are implementation details.
+  The public procedures are not, is-null, sqrt, abs and the generated min and
+  max overloads. Everything else here is a defproc- helper that a macro above
+  lowers to: the print procedures and min-i64. Another namespace cannot name
+  one, so the public names are the language and the rest are implementation
+  details.
 
   The file is written bottom up: the first procedures use only the few forms
   the compiler provides, and later ones build on the procedures above them.
@@ -22,8 +21,9 @@
   extern declarations. An intrinsic is just an external function whose name
   starts with llvm. The print runtime at the end is written in clodin too:
   only the final write crosses into the JVM."
-  ;; A clodin procedure named not replaces clojure.core/not in this namespace.
-  (:refer-clojure :exclude [not min max while])
+  ;; The clodin procedures named abs and not replace clojure.core/abs and
+  ;; clojure.core/not in this namespace.
+  (:refer-clojure :exclude [abs not min max while])
   (:require [clodin.compiler :as compiler
              :refer [defproc defproc- defvar extern macro]]
             [clodin.names :as names]))
@@ -115,50 +115,32 @@
 (extern llvm.smax.i64 [:i64 :i64] :i64)
 (extern llvm.smax.i32 [:i32 :i32] :i32)
 
-;; Integer abs has no one-argument intrinsic, so it is written in clodin.
-(defproc- abs-i64 [value :i64]
-  (if (< value 0)
-    (- 0 value)
-    value))
-
-(defproc- abs-i32 [value :i32]
-  (if (< value 0)
-    (- 0 value)
-    value))
-
-(defproc- abs-f64 [value :f64]
-  (llvm.fabs.f64 value))
-
-(defproc- abs-f32 [value :f32]
-  (llvm.fabs.f32 value))
-
-(defproc- sqrt-f64 [value :f64]
+;; sqrt and abs are overloaded procedures rather than macros: the argument
+;; type selects the overload, which is the same choice a macro would make from
+;; the operand type. The float overloads call an LLVM intrinsic, which lowers
+;; to one instruction, and integer abs has no one-argument intrinsic, so it is
+;; written in clodin.
+(defproc sqrt [value :f64]
   (llvm.sqrt.f64 value))
 
-(defproc- sqrt-f32 [value :f32]
+(defproc sqrt [value :f32]
   (llvm.sqrt.f32 value))
 
-;; sqrt and abs pick the procedure above that implements them for the operand
-;; type. The operand type is asked of the compiler at expansion time, the
-;; same way if decides between a value and a statement expansion.
-(def ^:private math-procedures
-  {:sqrt {:f64 'sqrt-f64 :f32 'sqrt-f32}
-   :abs {:f64 'abs-f64 :f32 'abs-f32 :i64 'abs-i64 :i32 'abs-i32}})
+(defproc abs [value :f64]
+  (llvm.fabs.f64 value))
 
-(macro ^:no-clojure-wrapper sqrt [value]
-  (let [type (compiler/macro-form-type &env value)]
-    (if-let [procedure (get-in math-procedures [:sqrt type])]
-      `(~(symbol names/core-namespace (str procedure)) ~value)
-      (throw (ex-info (str "sqrt expects a float operand, got "
-                           (or type "no value"))
-                      {:type type :form &form})))))
+(defproc abs [value :f32]
+  (llvm.fabs.f32 value))
 
-(macro ^:no-clojure-wrapper abs [value]
-  (let [type (compiler/macro-form-type &env value)]
-    (if-let [procedure (get-in math-procedures [:abs type])]
-      `(~(symbol names/core-namespace (str procedure)) ~value)
-      (throw (ex-info (str "abs expects a number, got " (or type "no value"))
-                      {:type type :form &form})))))
+(defproc abs [value :i64]
+  (if (< value 0)
+    (- 0 value)
+    value))
+
+(defproc abs [value :i32]
+  (if (< value 0)
+    (- 0 value)
+    value))
 
 (defproc- min-i64 [a :i64 b :i64]
   (llvm.smin.i64 a b))

@@ -90,12 +90,6 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 - [ ] Add `break` and `continue` as macros over `label` and `goto`, with
       `gensym` labels for the enclosing loop.
 
-- [ ] Turn the sqrt and abs macros into overloaded procedures in
-      clodin.core. The macros now dispatch on the operand type and emit a call
-      to the procedure for it, which is what overload resolution already
-      does; min and max are generated overloads. Doing it removes two
-      macros and their type-dispatch tables.
-
 ## Core library compilation
 
 - [ ] Compile clodin.core as one permanent module with direct symbols rather

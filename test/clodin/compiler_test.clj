@@ -573,7 +573,7 @@
                               (ex-message (ex-cause error)))))))))
 
 (deftest test-core-derived-forms
-  (testing "sqrt and abs pick the procedure for the operand type"
+  (testing "sqrt and abs pick the overload for the argument type"
     (is (= 3.0 (sqrt-of 9.0)))
     (is (= 3.0 (sqrt-f32-of 9.0)))
     (is (= 7 (abs-int -7)))
@@ -581,13 +581,14 @@
     (is (= 7.5 (abs-float -7.5)))
     (is (= 7.5 (abs-f32-value -7.5))))
 
-  (testing "an operand no procedure covers is refused while expanding"
+  (testing "an argument type no overload takes is refused"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                          #"sqrt expects a float operand"
+                          #"No overload of clodin.core/sqrt"
                           (compiler/define-proc! "clodin.compiler-test"
                             "sqrt-of-integer" ['value] [:i64]
                             '[(sqrt value)] nil false)))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"abs expects a number"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"No overload of clodin.core/abs"
                           (compiler/define-proc! "clodin.compiler-test"
                             "abs-of-pointer" ['value] [:ptr]
                             '[(abs value)] nil false))))
