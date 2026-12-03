@@ -452,6 +452,35 @@
   [^MemorySegment block]
   (not (null? (block-terminator block))))
 
+(defn first-basic-block
+  "The first basic block of a function, or nil for a function with none."
+  ^MemorySegment [^MemorySegment function]
+  (LLVM/LLVMGetFirstBasicBlock function))
+
+(defn next-basic-block
+  "The next basic block in the function, or nil at the end."
+  ^MemorySegment [^MemorySegment block]
+  (LLVM/LLVMGetNextBasicBlock block))
+
+(defn predecessor-blocks
+  "Every block whose terminator branches to the given block."
+  [^MemorySegment function ^MemorySegment block]
+  (loop [candidate (first-basic-block function)
+         predecessors []]
+    (if (null? candidate)
+      predecessors
+      (let [terminator (block-terminator candidate)
+            branches-to-target?
+            (when-not (null? terminator)
+              (some (fn [index]
+                      (= (.address (LLVM/LLVMGetSuccessor terminator (int index)))
+                         (.address block)))
+                    (range (LLVM/LLVMGetNumSuccessors terminator))))]
+        (recur (next-basic-block candidate)
+               (if branches-to-target?
+                 (conj predecessors candidate)
+                 predecessors))))))
+
 (defn build-phi
   "Builds a phi node of the given LLVM type. A phi must be the first
   instruction of its block, so the block has to be empty when this is called."

@@ -1907,8 +1907,9 @@
 
 (defn- compile-phi
   "Compiles a phi as (phi join-label [pred-label value] ...) or
-  (phi type join-label [pred-label value] ...). Each value must be an SSA
-  definition in the named predecessor block."
+  (phi type join-label [pred-label value] ...). A clause whose predecessor
+  does not branch to the join block is ignored, so an if macro can always
+  list both arms even when one of them diverges."
   [state environment expression expected-type]
   (let [[explicit-type join-label clause-forms]
         (if (keyword? (second expression))
@@ -1919,41 +1920,54 @@
                            (pr-str join-label))
                       {:expression expression})))
     (when explicit-type (validate-ssa-type explicit-type expression))
-    (label-block state join-label "phi")
     (when (empty? clause-forms)
       (throw (ex-info "phi needs at least one incoming value"
                       {:expression expression})))
-    (let [clauses
-          (mapv (fn [clause]
-                  (when-not (and (vector? clause) (= 2 (count clause)))
-                    (throw (ex-info "phi clauses must be [label value]"
-                                    {:clause clause})))
-                  (let [predecessor (nth clause 0)
-                        value-name (nth clause 1)]
-                    (when-not (symbol? predecessor)
-                      (throw (ex-info "phi predecessor must be a label symbol"
-                                      {:clause clause})))
-                    (when-not (symbol? value-name)
-                      (throw (ex-info "phi value must be an SSA name"
-                                      {:clause clause})))
-                    (let [predecessor-block (label-block state predecessor "phi")
-                          ssa (get (:ssa state) value-name)]
-                      (when-not ssa
-                        (throw (ex-info (str "phi refers to unknown SSA value "
-                                             value-name)
-                                        {:value value-name})))
-                      (when-not (same-block? predecessor-block (:block ssa))
-                        (throw (ex-info (str "SSA value " value-name
-                                             " is not defined in predecessor "
-                                             predecessor)
-                                        {:value value-name
-                                         :predecessor predecessor})))
-                      {:value (:value ssa)
-                       :type (:type ssa)
-                       :block predecessor-block})))
-                clause-forms)
+    (let [join-block (label-block state join-label "phi")
+          predecessors (llvm/predecessor-blocks (:function state) join-block)
+          clauses (keep (fn [clause]
+                          (when-not (and (vector? clause) (= 2 (count clause)))
+                            (throw (ex-info "phi clauses must be [label value]"
+                                            {:clause clause})))
+                          (let [predecessor (nth clause 0)
+                                value-name (nth clause 1)]
+                            (when-not (symbol? predecessor)
+                              (throw (ex-info "phi predecessor must be a label symbol"
+                                              {:clause clause})))
+                            (when-not (symbol? value-name)
+                              (throw (ex-info "phi value must be an SSA name"
+                                              {:clause clause})))
+                            (let [predecessor-block
+                                  (label-block state predecessor "phi")]
+                              (when (some #(same-block? % predecessor-block)
+                                          predecessors)
+                                (let [ssa (get (:ssa state) value-name)]
+                                  (when-not ssa
+                                    (throw (ex-info
+                                             (str "phi refers to unknown SSA value "
+                                                  value-name)
+                                             {:value value-name})))
+                                  (when-not (same-block? predecessor-block
+                                                         (:block ssa))
+                                    (throw (ex-info
+                                             (str "SSA value " value-name
+                                                  " is not defined in predecessor "
+                                                  predecessor)
+                                             {:value value-name
+                                              :predecessor predecessor})))
+                                  {:value (:value ssa)
+                                   :type (:type ssa)
+                                   :block predecessor-block})))))
+                        clause-forms)
           types (distinct (map :type clauses))
           result-type (or explicit-type (first types))]
+      (when (empty? clauses)
+        (throw (ex-info "phi has no live incoming values"
+                        {:expression expression})))
+      (when-not (= (count predecessors) (count clauses))
+        (throw (ex-info "phi is missing an incoming value for a predecessor"
+                        {:predecessors (count predecessors)
+                         :clauses (count clauses)})))
       (when-not (or explicit-type (= 1 (count types)))
         (throw (ex-info (str "phi incoming values have mixed types "
                              (vec types))
