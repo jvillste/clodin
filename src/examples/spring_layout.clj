@@ -256,18 +256,18 @@
 (deftest test-step-layout
   (testing "pulls two connected nodes together when they are further apart than the node distance"
     (let [[[first-x _] _] (step-layout [[0.0 0.0]
-                                       [100.0 0.0]]
-                                      [[1] [0]]
-                                      10
-                                      1000)]
+                                        [100.0 0.0]]
+                                       [[1] [0]]
+                                       10
+                                       1000)]
       (is (pos? first-x))))
 
   (testing "pushes two connected nodes apart when they are closer than the node distance"
     (let [[[first-x _] _] (step-layout [[0.0 0.0]
-                                       [1.0 0.0]]
-                                      [[1] [0]]
-                                      10
-                                      1000)]
+                                        [1.0 0.0]]
+                                       [[1] [0]]
+                                       10
+                                       1000)]
       (is (neg? first-x)))))
 
 (defn- run-simulation

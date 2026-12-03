@@ -21,5 +21,4 @@
   (to-i32 0))
 
 (comment
-  (clodin.compiler/build-executable! 'examples.standalone-app {:output "hello"})
-  )
+  (clodin.compiler/build-executable! 'examples.standalone-app {:output "hello"}))

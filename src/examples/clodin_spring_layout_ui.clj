@@ -300,5 +300,4 @@
                                                {:node-distance 10
                                                 :iterations 5000}))
   (compiler/set-optimization-level! #_:none
-                                    :O3)
-  )
+   :O3))

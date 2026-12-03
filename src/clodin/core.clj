@@ -20,7 +20,7 @@
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
   (:refer-clojure :exclude [not min max while])
   (:require [clodin.compiler :as compiler
-            :refer [defproc extern macro]]
+             :refer [defproc extern macro]]
             [clodin.names :as names]))
 
 (defproc not [value :boolean]

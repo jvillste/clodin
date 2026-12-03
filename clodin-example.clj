@@ -73,9 +73,7 @@
   (let [pointer [:i32 :*] (malloc (* 5 (size-of :i64)))])
 
   ;; number literals are automatically cast to the expected type
-  (let [pointer :i8 200])
-
-  )
+  (let [pointer :i8 200]))
 
 ;; to get a pointer to a variable use the "pointer" form.
 
@@ -135,9 +133,7 @@
 
   ;; this mismatch in type length 6 and literal length 3 throws an
   ;; exception
-  (let [slice [:i64 6] [:i64 [1 2 3]]])
-
-  )
+  (let [slice [:i64 6] [:i64 [1 2 3]]]))
 
 ;; composite types are symbols, because they have a definition in
 ;; the source code and they are represented as vars with the source
@@ -176,9 +172,7 @@
   ;; this turns String struct into a null terminated c string by
   ;; copying the string and adding the terimnating null.
   ;; the c-string is stack allocated
-  (clodin.core/to-c-string "Hello")
-
-  )
+  (clodin.core/to-c-string "Hello"))
 
 (struct Person
   :name String
@@ -186,9 +180,7 @@
 
 
 (macro set-fields [struct & field-value-pairs]
-       (assert (< (count field-value-pairs)))
-
-       )
+  (assert (< (count field-value-pairs))))
 
 (comment
 
@@ -212,9 +204,7 @@
   (let [person Person :zeroed
         person-pointer [Person :*] (pointer person)]
     (set-fields person-pointer :name "Jack")
-    (set-fields person-pointer :age 10))
-
-  )
+    (set-fields person-pointer :age 10)))
 
 ;; this creates person struct in the stack. Assoc calls mutate it and
 ;; finally it is copied to the caller as a retrun value
@@ -237,9 +227,7 @@
   ;; uninitialized fields in a struct literal are zero initialized
   ;; this returns 0
   (let [jack Person [Person {:name "Jack"}]]
-    (:age jack))
-
-  )
+    (:age jack)))
 
 ;; overloading procedures
 
@@ -370,8 +358,7 @@
   (let [from [:i64 [1 2 3]]
         to [:f64 :zeroed]]
     (convert-all from to)
-    to)
-  )
+    to))
 
 ;; field names as runctions and interfaces for structs
 

@@ -121,9 +121,9 @@
   ([namespace] (module-llvm-ir namespace {}))
   ([namespace options]
    (compiler/with-linked-module
-    (compiler/procedures-for-namespace namespace options)
-    (fn [module _arena]
-      (llvm/module-to-string module)))))
+     (compiler/procedures-for-namespace namespace options)
+     (fn [module _arena]
+       (llvm/module-to-string module)))))
 
 (defn module-assembly
   "Returns the target assembly of the linked module for namespace and the
@@ -135,18 +135,18 @@
   ([namespace] (module-assembly namespace {}))
   ([namespace {:keys [optimization-level] :as options}]
    (compiler/with-linked-module
-    (compiler/procedures-for-namespace namespace options)
-    (fn [module arena]
-      (llvm/init-targets!)
-      (let [target-machine (llvm/create-target-machine arena)]
-        (try
-          (llvm/set-module-target! module target-machine arena)
-          (optimize-if-requested module arena optimization-level)
-          (String. (llvm/emit-to-memory-buffer target-machine module
-                                               (LLVM/LLVMAssemblyFile) arena)
-                   StandardCharsets/UTF_8)
-          (finally
-            (llvm/dispose-target-machine target-machine))))))))
+     (compiler/procedures-for-namespace namespace options)
+     (fn [module arena]
+       (llvm/init-targets!)
+       (let [target-machine (llvm/create-target-machine arena)]
+         (try
+           (llvm/set-module-target! module target-machine arena)
+           (optimize-if-requested module arena optimization-level)
+           (String. (llvm/emit-to-memory-buffer target-machine module
+                                                (LLVM/LLVMAssemblyFile) arena)
+                    StandardCharsets/UTF_8)
+           (finally
+             (llvm/dispose-target-machine target-machine))))))))
 
 (defn module-disassembly
   "Returns the disassembled machine code of the linked module for namespace
@@ -158,23 +158,23 @@
   ([namespace] (module-disassembly namespace {}))
   ([namespace {:keys [optimization-level] :as options}]
    (compiler/with-linked-module
-    (compiler/procedures-for-namespace namespace options)
-    (fn [module arena]
-      (llvm/init-targets!)
-      (let [target-machine (llvm/create-target-machine arena)
-            object-bytes (try
-                           (llvm/set-module-target! module target-machine arena)
-                           (optimize-if-requested module arena optimization-level)
-                           (llvm/emit-to-memory-buffer target-machine module
-                                                       (LLVM/LLVMObjectFile) arena)
-                           (finally
-                             (llvm/dispose-target-machine target-machine)))
-            object-file (java.io.File/createTempFile "clodin-module-" ".o")]
-        (try
-          (io/copy object-bytes object-file)
-          (disassemble-object object-file)
-          (finally
-            (io/delete-file object-file true))))))))
+     (compiler/procedures-for-namespace namespace options)
+     (fn [module arena]
+       (llvm/init-targets!)
+       (let [target-machine (llvm/create-target-machine arena)
+             object-bytes (try
+                            (llvm/set-module-target! module target-machine arena)
+                            (optimize-if-requested module arena optimization-level)
+                            (llvm/emit-to-memory-buffer target-machine module
+                                                        (LLVM/LLVMObjectFile) arena)
+                            (finally
+                              (llvm/dispose-target-machine target-machine)))
+             object-file (java.io.File/createTempFile "clodin-module-" ".o")]
+         (try
+           (io/copy object-bytes object-file)
+           (disassemble-object object-file)
+           (finally
+             (io/delete-file object-file true))))))))
 
 (defn annotate-proc-assembly
   "Returns the named procedure's assembly annotated with descriptions."
@@ -277,7 +277,7 @@
                   "\tfsub\tv18.4s, v3.4s, v16.4s"))))
   (testing "structure stores describe the element type and post-index"
     (let [annotated (annotate/annotate-assembly
-                    "\tst2.4s\t{ v4, v5 }, [x9], #32")]
+                     "\tst2.4s\t{ v4, v5 }, [x9], #32")]
       (is (re-find #"store 2 interleaved vectors" annotated))
       (is (re-find #"v4 \(4 x f32\)" annotated))
       (is (re-find #"advance the address by 32 bytes" annotated))))

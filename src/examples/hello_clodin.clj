@@ -11,5 +11,4 @@
 (comment
   (clodin.compiler/build-executable! *ns* {:output "hello"})
 
-  (inspect/print-annotated-proc-assembly! "main")
-  )
+  (inspect/print-annotated-proc-assembly! "main"))

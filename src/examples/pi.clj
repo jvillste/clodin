@@ -134,5 +134,4 @@
 (comment
   (clodin.compiler/build-executable! *ns* {:output "pi"})
 
-  (time (print-pi 5000))
-  )
+  (time (print-pi 5000)))

@@ -625,8 +625,8 @@
                       [(assoc values index value) (assoc types index retyped)]
                       [values types])
                     [values types]))
-                  [(vec values) (vec types)]
-                  (map-indexed vector operand-forms))]
+                [(vec values) (vec types)]
+                (map-indexed vector operand-forms))]
     [state values types]))
 
 (defn- compile-arithmetic
@@ -1727,9 +1727,9 @@
         (do
           (when-not (= (count predecessors) (count clauses))
             (throw (ex-info
-                     "phi is missing an incoming value for a predecessor"
-                     {:predecessors (count predecessors)
-                      :clauses (count clauses)})))
+                    "phi is missing an incoming value for a predecessor"
+                    {:predecessors (count predecessors)
+                     :clauses (count clauses)})))
           (when-not (or explicit-type (= 1 (count types)))
             (throw (ex-info (str "phi incoming values have mixed types "
                                  (vec types))
@@ -1860,7 +1860,7 @@
   last form supplies the value unless value-needed? is false."
   [state environment expression value-needed? expected-type]
   (let [state (compile-body state environment (rest expression)
-                           value-needed? expected-type)]
+                            value-needed? expected-type)]
     [state (:result-value state) (:return-type state)]))
 
 (defn- compile-statement
@@ -2000,9 +2000,9 @@
           (= operator 'let)
           (let [[_ bindings & inner-body] form
                 environment (reduce (fn [environment [name declared-type _]]
-                                    (assoc environment name {:type declared-type}))
-                                  environment
-                                  (partition 3 bindings))]
+                                      (assoc environment name {:type declared-type}))
+                                    environment
+                                    (partition 3 bindings))]
             (body-form-type environment inner-body))
 
           (= operator 'pointer-call)
@@ -2070,8 +2070,8 @@
                 (when (literal-fits? argument-form param-type)
                   (+ score (if (= (literal-default-type argument-form)
                                   param-type)
-                               1
-                               0)))
+                             1
+                             0)))
 
                 :else
                 (when (= (form-type environment argument-form) param-type)
@@ -2104,8 +2104,8 @@
                            :candidates (mapv :param-types overloads)})))
         (let [scored (keep (fn [entry]
                              (when-let [score (overload-score environment
-                                                               entry
-                                                               argument-forms)]
+                                                              entry
+                                                              argument-forms)]
                                [score entry]))
                            by-arity)]
           (when (empty? scored)
@@ -2168,7 +2168,7 @@
       (is (nil? (form-type environment
                            (macroexpand-clodin-form environment
                                                     '(if flag (set integer 1)
-                                                      (set integer 2))
+                                                         (set integer 2))
                                                     false nil)))))
     (testing "an untyped compiler form is refused rather than read as a call"
       (with-redefs [compiler-forms (conj compiler-forms 'mystery)]
@@ -2263,7 +2263,7 @@
               (if (and (seq? expanded) (= 'ssa (first expanded)))
                 (let [name (second expanded)
                       explicit-type (when (and (= 4 (count expanded))
-                                             (keyword? (nth expanded 2)))
+                                               (keyword? (nth expanded 2)))
                                       (nth expanded 2))
                       value-index (if explicit-type 3 2)
                       value-form (nth expanded value-index nil)
@@ -2334,19 +2334,19 @@
                                     binding-environment)))))]
                  (apply list 'let expanded-bindings
                         (macroexpand-body-forms binding-environment body
-                                                 value-needed? expected-type)))
+                                                value-needed? expected-type)))
                (let [expanded (apply list 'let
                                      (map #(macroexpand-clodin-form
                                             environment % true nil)
                                           bindings))]
                  (apply list expanded
                         (macroexpand-body-forms environment body
-                                                 value-needed? expected-type)))))
+                                                value-needed? expected-type)))))
 
            (= operator 'do)
            (apply list 'do
                   (macroexpand-body-forms environment (rest form)
-                                           value-needed? expected-type))
+                                          value-needed? expected-type))
 
            (= operator 'ssa)
            (let [explicit-type (when (and (= 4 (count form))
@@ -2532,7 +2532,7 @@
   (testing "a later binding sees the type of an earlier one"
     (is (= '[first-value :i64 1 second-value :i64 first-value]
            (first (elaborate-let-bindings {}
-                                           '[first-value 1 second-value first-value])))))
+                                          '[first-value 1 second-value first-value])))))
   (testing "the parameter types are visible"
     (is (= '[root :f64 (* value 2)]
            (first (elaborate-let-bindings {'value {:type :f64}}
@@ -2584,7 +2584,7 @@
    (let [dependencies (atom #{})
          expanded (binding [*macro-dependencies* dependencies]
                     (macroexpand-body-forms environment source-forms
-                                             value-needed? expected-type))]
+                                            value-needed? expected-type))]
      [(mapv #(elaborate-form environment %) expanded) @dependencies])))
 
 (deftest test-elaborate-form
@@ -2643,7 +2643,7 @@
                                                      :kind :param}])
                                       param-names param-types (range)))
             state (compile-body state environment body-forms
-                               (not statement-body?) return-type)
+                                (not statement-body?) return-type)
             result-value (:result-value state)
             effective-return-type (or return-type (:return-type state))]
         (doseq [[label {:keys [defined?]}] (:labels state)]
@@ -2996,8 +2996,8 @@
   "The return type inferred from an entry's AST, or nil for a void body."
   [entry]
   (body-form-type (inference-environment (:namespace entry)
-                                          (:param-names entry)
-                                          (:param-types entry))
+                                         (:param-names entry)
+                                         (:param-types entry))
                   (:ast entry)))
 
 (defn- settle-signatures!
@@ -3028,8 +3028,8 @@
   (doseq [[name entry] @procedure-registry]
     (let [source-forms (or (:source-ast entry) (:ast entry))
           environment (inference-environment (:namespace entry)
-                                            (:param-names entry)
-                                            (:param-types entry))
+                                             (:param-names entry)
+                                             (:param-types entry))
           [ast macros] (prepare-body-forms
                         environment source-forms
                         (not= :void (:explicit-return-type entry))
@@ -3194,10 +3194,10 @@
         ;; so a macro redefinition can expand this procedure again.
         source-forms (vec body-forms)
         [body-forms macro-dependencies] (prepare-body-forms
-                                        environment source-forms
-                                        (not= :void explicit-return-type)
-                                        (when-not (= :void explicit-return-type)
-                                          explicit-return-type))
+                                         environment source-forms
+                                         (not= :void explicit-return-type)
+                                         (when-not (= :void explicit-return-type)
+                                           explicit-return-type))
         ;; A declared return type is never inferred, and :void means the body
         ;; is a statement, so there is no value to infer from.
         inferred (when-not explicit-return-type
@@ -3529,8 +3529,8 @@
                        :argument-count (count arguments)})))
     (let [scored (keep (fn [[entry-key entry]]
                          (let [scores (map clojure-argument-score
-                                          arguments
-                                          (:param-types entry))]
+                                           arguments
+                                           (:param-types entry))]
                            (when (every? some? scores)
                              [(reduce + scores) entry-key entry])))
                        by-arity)]
@@ -3921,7 +3921,7 @@
         (alter-var-root
          macro-var
          (constantly (wrap-top-level-macro namespace qualified
-                                          original-function)))
+                                           original-function)))
         (when existing
           (reevaluate-top-level-expansions! qualified)
           (reemit-all-bodies!))
@@ -3986,8 +3986,8 @@
                   "; an unqualified reference means the form")))
     (if no-clojure-wrapper?
       `(register-macro-function!
-         ~namespace ~(str name)
-         (fn [~'&form ~'&env ~@params] ~@body))
+        ~namespace ~(str name)
+        (fn [~'&form ~'&env ~@params] ~@body))
       `(do
          (clojure.core/defmacro ~name ~params ~@body)
          (register-macro! ~namespace ~(str name))))))
@@ -4027,8 +4027,8 @@
       `(defn ~name
          ~@(for [arity arities
                  :let [arguments (mapv (fn [index]
-                                        (gensym (str "argument" index)))
-                                      (range arity))]]
+                                         (gensym (str "argument" index)))
+                                       (range arity))]]
              `([~@arguments]
                (invoke-procedure ~qualified [~@arguments])))))))
 
@@ -4467,7 +4467,7 @@
       (try
         (stack-scratch-record-address addresses)
         (is (zero? (mod (.address ^MemorySegment
-                                  (.getAtIndex addresses ValueLayout/ADDRESS 0))
+                         (.getAtIndex addresses ValueLayout/ADDRESS 0))
                         16)))
         (finally
           (.close arena)))))
@@ -4480,7 +4480,7 @@
         (stack-scratch-record-addresses addresses address-count)
         (let [collected (mapv (fn [index]
                                 (.address ^MemorySegment
-                                          (.getAtIndex addresses ValueLayout/ADDRESS index)))
+                                 (.getAtIndex addresses ValueLayout/ADDRESS index)))
                               (range address-count))]
           (is (apply = collected)))
         (finally

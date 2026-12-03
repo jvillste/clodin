@@ -342,8 +342,8 @@
        (~'goto ~join-label)
        (~'label ~join-label)
        (~'phi ~@type-args ~join-label
-             [~then-label ~then-value]
-             [~else-label ~else-value]))))
+              [~then-label ~then-value]
+              [~else-label ~else-value]))))
 
 (defproc ssa-if-i32 [condition :boolean a :i32 b :i32] :i32
   (ssa-if condition a b))
@@ -526,13 +526,13 @@
     (compiler/define-proc! "clodin.compiler" "reload-overload-caller" ['value] [:i64]
       '[(reload-overload value)] nil false)
     (is (= 6 (compiler/invoke-procedure
-                "clodin.compiler/reload-overload-caller" [5])))
+              "clodin.compiler/reload-overload-caller" [5])))
     (is (= 2.0 (compiler/invoke-procedure
-                    "clodin.compiler/reload-overload" [1.5])))
+                "clodin.compiler/reload-overload" [1.5])))
     (compiler/define-proc! "clodin.compiler" "reload-overload" ['value] [:i64]
       '[(+ value 100)] nil false)
     (is (= 105 (compiler/invoke-procedure
-                  "clodin.compiler/reload-overload-caller" [5])))
+                "clodin.compiler/reload-overload-caller" [5])))
     (finally
       (compiler/set-build-mode! :monolithic))))
 
@@ -559,7 +559,7 @@
       ['value] [:i64]
       '[(clodin.compiler-test/add-one value)] nil false)
     (is (= 6 (compiler/invoke-procedure
-                "examples.other/macro-qualified-caller" [5]))))
+              "examples.other/macro-qualified-caller" [5]))))
 
   (testing "macros and procedures share the namespace"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"conflicts with a macro"
@@ -628,8 +628,8 @@
     (is (= 1 (ssa-if-untyped true)))
     (is (= 2 (ssa-if-untyped false)))
     (is (= :i64 (:return-type
-                  (get @compiler/procedure-registry
-                       "clodin.compiler-test/ssa-if-untyped")))))
+                 (get @compiler/procedure-registry
+                      "clodin.compiler-test/ssa-if-untyped")))))
 
   (testing "a phi ignores an incoming edge from a diverging arm"
     (is (= 9 (divergence-aware-phi true)))
@@ -660,17 +660,17 @@
   (try
     (binding [*ns* (find-ns 'clodin.compiler-test)]
       (eval '(clodin.compiler/macro define-constant-overloads [name value]
-              `(do
-                 (defproc ~name [] (+ ~value 1))
-                 (defproc ~name [ignored :i64] (+ ~value 1))))))
+               `(do
+                  (defproc ~name [] (+ ~value 1))
+                  (defproc ~name [ignored :i64] (+ ~value 1))))))
     (is (= 43 (macro-generated)))
     (is (= 43 (macro-generated 7)))
     (finally
       (binding [*ns* (find-ns 'clodin.compiler-test)]
         (eval '(clodin.compiler/macro define-constant-overloads [name value]
-                `(do
-                   (defproc ~name [] ~value)
-                   (defproc ~name [ignored :i64] ~value))))))))
+                 `(do
+                    (defproc ~name [] ~value)
+                    (defproc ~name [ignored :i64] ~value))))))))
 
 
 (deftest test-min-max-overloads
@@ -797,7 +797,7 @@
     (is (= 45 (inferred-let-sum 10))))
   (testing "a typed and an untyped binding can share one vector"
     (is (= :f64 (:return-type (get @compiler/procedure-registry
-                                    "clodin.compiler-test/inferred-let-mixed")))))
+                                   "clodin.compiler-test/inferred-let-mixed")))))
   (testing "an inferred binding can hold a loaded value"
     (let [arena (Arena/ofShared)
           buffer (.allocate arena 16)]
@@ -809,22 +809,22 @@
           (.close arena)))))
   (testing "the stored AST carries the inferred type"
     (let [let-form (first (:ast (get @compiler/procedure-registry
-                                      "clodin.compiler-test/inferred-let-branch")))]
+                                     "clodin.compiler-test/inferred-let-branch")))]
       (is (= 'let (first let-form)))
       (is (= :i64 (nth (second let-form) 1)))))
   (testing "a value that produces no value cannot be inferred"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot infer the type"
                           (compiler/define-proc!
-                           "clodin.compiler-test" "inferred-let-void-value" [] []
-                           '[(let [value (when true 1)] value)] :i64 false)))))
+                            "clodin.compiler-test" "inferred-let-void-value" [] []
+                            '[(let [value (when true 1)] value)] :i64 false)))))
 
 (deftest test-inferred-binding-mismatch-message
   (testing "setting an inferred binding to another type names the inference"
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo #"inferred from its initial value"
          (compiler/define-proc!
-          "clodin.compiler-test" "inferred-set-wrong-type" [] []
-          '[(let [value 1] (set value 2.0))] nil false)))))
+           "clodin.compiler-test" "inferred-set-wrong-type" [] []
+           '[(let [value 1] (set value 2.0))] nil false)))))
 
 (deftest test-literal-adaptation
   (testing "a binding, an argument and a return value can be a literal"
@@ -854,15 +854,15 @@
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo #"does not fit"
          (compiler/define-proc! "clodin.compiler-test"
-                                "literal-that-does-not-fit" [] []
-                                '[(let [narrow :i32 3000000000] narrow)]
-                                nil false))))
+           "literal-that-does-not-fit" [] []
+           '[(let [narrow :i32 3000000000] narrow)]
+           nil false))))
   (testing "an integer and a float still do not mix"
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo #"Mixed operand types"
          (compiler/define-proc! "clodin.compiler-test"
-                                "literal-mixed-operands" [] []
-                                '[(+ 1 2.0)] nil false)))))
+           "literal-mixed-operands" [] []
+           '[(+ 1 2.0)] nil false)))))
 
 
 (defproc if-choose [a :i64 b :i64]

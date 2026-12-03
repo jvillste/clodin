@@ -87,9 +87,9 @@
   [^MemorySegment context type value]
   (case (storage-type type)
     :i32 (llvm/const-int-of-type context :i32
-                                  (if (= :boolean type)
-                                    (if value 1 0)
-                                    (long value)))
+                                 (if (= :boolean type)
+                                   (if value 1 0)
+                                   (long value)))
     :f32 (llvm/const-real context :f32 (double value))
     :i64 (llvm/const-int-of-type context :i64 (long value))
     :f64 (llvm/const-real context :f64 (double value))

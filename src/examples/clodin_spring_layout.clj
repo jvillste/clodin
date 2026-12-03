@@ -258,7 +258,7 @@
   [dependency-graph & [{:keys [node-distance iterations]
                         :or {node-distance 10 iterations 200}}]]
   (let [{:keys [vars layout]} (graph-layout dependency-graph
-                                           {:node-distance node-distance})]
+                                            {:node-distance node-distance})]
     (try
       (run-simulation! layout node-distance iterations)
       (into {}
@@ -383,6 +383,4 @@
 
   (clodin.inspect/print-llvm-ir! "step-layout-native")
   (clodin.inspect/print-annotated-proc-assembly! "step-layout-native")
-  (clodin.inspect/print-disassembly! "step-layout-native")
-
-  )
+  (clodin.inspect/print-disassembly! "step-layout-native"))

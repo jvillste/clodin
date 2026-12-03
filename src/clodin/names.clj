@@ -116,7 +116,7 @@
           :else nil)))))
 
 (deftest test-resolve-name
-  (let [defined #{ "my.ns/helper" "clodin.core/print" }]
+  (let [defined #{"my.ns/helper" "clodin.core/print"}]
     (testing "an unqualified name finds its own namespace first"
       (is (= "my.ns/helper" (resolve-name "my.ns" 'helper defined))))
     (testing "an unqualified name falls back to clodin.core"

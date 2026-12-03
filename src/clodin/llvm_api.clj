@@ -240,7 +240,7 @@
         _ (when (pos? length)
             (.copyFrom native-bytes (MemorySegment/ofArray bytes)))
         constant (LLVM/LLVMConstStringInContext2 context native-bytes
-                                                  (long length) 0)
+                                                 (long length) 0)
         global (LLVM/LLVMAddGlobal module (LLVM/LLVMTypeOf constant)
                                    (c-string arena name))]
     (LLVM/LLVMSetInitializer global constant)
@@ -288,7 +288,7 @@
                   ^MemorySegment pointer ^Arena arena ^String name
                   alignment]
   (let [instruction (LLVM/LLVMBuildLoad2 builder element-type pointer
-                                        (name-token builder arena name))]
+                                         (name-token builder arena name))]
     (LLVM/LLVMSetOrdering instruction +atomic-acquire+)
     (set-alignment instruction alignment)
     instruction))
@@ -843,8 +843,8 @@
           ;; A segment shorter than the message makes getString throw
           ;; "No null terminator found" and hides the real failure.
           message (some-> message-pointer
-                        (.reinterpret error-message-limit)
-                        (.getString 0))]
+                          (.reinterpret error-message-limit)
+                          (.getString 0))]
       (LLVM/LLVMDisposeErrorMessage message-pointer)
       message)))
 
