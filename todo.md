@@ -112,51 +112,59 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 ## Aggregate layer: removing raw pointers from the spring layout
 
 `examples.clodin-spring-layout` takes its buffers from a Clojure arena as an
-address. Structs, typed pointers, `cast`, `size-of`/`align-of` and `trap` are
-implemented, so a node is one `Position` and the position stride is gone; the
-CSR geometry and the arena seam remain. In this order, each step usable on its
-own:
+address. Structs, generic structs, typed pointers, `cast`,
+`size-of`/`align-of`, `trap`, `to-slice` and checked `slice-get`/`slice-set`
+are implemented, so a node is one `Position`, the positions and displacements
+are `[Slice Position]`, the CSR buffers are `[Slice :i64]` and the physics no
+longer carries a count. The CSR geometry itself and the arena seam remain. In
+this order, each step usable on its own:
 
-- [ ] `to-slice`, the base-library `Slice` generic struct and checked
-      `slice-get`/`slice-set`.
+- [ ] Generic procedures.
 
-  This is what replaces a `(pointer, count)` parameter pair: a slice carries
-  its own length and a failed check traps. The two-argument
-  `(to-slice pointer length)` is the bridge from an arena pointer; the
-  one-argument form needs fixed arrays. The positions buffer becomes a
-  `[Slice Position]` and the CSR buffers `[Slice :i64]`.
+  A procedure with a type parameter is a template: `fill-buffer [pointer
+  [:T :*] value :T count :i64]` binds `:T` at the call, unifies the argument
+  types with the parameter patterns and emits one specialization per binding.
+  Generic structs already exist, and `Slice` is one; until generic procedures
+  exist the base-library `slice-get`/`slice-set` stay macros and any user
+  procedure over a slice must name its element type.
 
-- [ ] Generic procedures and generic structs.
+- [ ] Fixed arrays and the one-argument `to-slice`.
 
-  `Slice` is `[Slice :T]` and `slice-get`/`slice-set` are generic, so the
-  final spelling needs `:T`/`:N` parameters, unification at the call site and
-  one specialization per binding. Until then a `slice-get`/`slice-set` macro
-  over a typed pointer is a working intermediate.
+  `[T N]` is an inline value type with a compile-time length, so `(to-slice
+  array)` needs no count and `array-length` is static. That also unlocks a
+  `Slice` over a local buffer without an arena pointer.
+
+- [ ] Alias and `String`.
+
+  `(alias String [Slice :u8])` is a transparent type name. The base-library
+  string layer needs it plus a string literal type that carries its bytes and
+  length instead of a bare `:ptr`.
 
 - [ ] Variable fields and field pointers.
 
-  `set-field` writes one field of a struct local, a pointer or a nested field,
-  but a struct value is read, updated and written whole when it is an element
-  of a pointer buffer. `(:field place)` as a place and an `offset-of` would
-  avoid the copy. The same form would decide how a struct field is passed to
-  slice accessors.
+  `set-field` writes one field of a struct local, a typed pointer or a nested
+  field, but a struct that is a slice element is read, updated and written
+  whole. `(:field place)` as a place and an `offset-of` would avoid the copy,
+  and the same form decides how a field is passed to slice accessors.
 
-- [ ] Struct values at the JVM glue.
+- [ ] Struct and slice values at the JVM glue.
 
   A procedure may take or return a struct value natively, but no downcall
-  handle is built for such a signature and `invoke-procedure` refuses it.
-  Marshalling needs a `MemoryLayout` for a struct (size, alignment, field
-  offsets) so panama can pass and return a `MemorySegment`, and then the FFI
-  seam no longer writes `{pointer,length}` by hand.
+  handle is built for such a signature and `invoke-procedure` refuses it. A
+  slice is a struct value, so the spring layout builds its slices at the entry
+  point from the arena pointer. Marshalling needs a `MemoryLayout` for a
+  struct (size, alignment, field offsets) so panama can pass and return a
+  `MemorySegment`; then the public signatures could take slices directly.
 
 - [ ] `shape` and `interface` from clodin-example.clj, if polymorphism over
-      `Slice` and `DynamicArray` is wanted.
+  `Slice` and `DynamicArray` is wanted.
 
-  Not part of design.md's core. A concrete `Slice` carries the physics loop,
-  so this is a language-surface question, not a blocker.
+  Not part of design.md's core. `slice-get`/`slice-set` already work with any
+  struct that has `:pointer` and `:length` fields, so a concrete slice carries
+  the physics loop and this is a language-surface question, not a blocker.
 
-Fixed arrays, `DynamicArray`, `assert` and the `pointer` form are not needed
-for this rewrite.
+`DynamicArray`, `assert` and the `pointer` form are not needed for this
+rewrite.
 
 ## Correctness gaps
 

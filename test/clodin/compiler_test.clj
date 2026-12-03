@@ -2171,23 +2171,23 @@
 ;;; ---------------------------------------------------------------------------
 
 (struct Position
-        :x :f32
-        :y :f32)
+  :x :f32
+  :y :f32)
 
 (struct Padded
-        :flag :boolean
-        :value :i64)
+  :flag :boolean
+  :value :i64)
 
 (struct Inner
-        :value :i64)
+  :value :i64)
 
 (struct Outer
-        :inner Inner
-        :label :i32)
+  :inner Inner
+  :label :i32)
 
 (struct Node
-        :value :i64
-        :next [Node :*])
+  :value :i64
+  :next [Node :*])
 
 (defproc- make-position [x :f32 y :f32] Position
   [Position {:x x :y y}])
@@ -2357,7 +2357,8 @@
                                                      [:value :i64
                                                       :other :i64]))))
       (finally
-        (swap! types/struct-registry dissoc qualified)))))
+        (swap! types/struct-registry dissoc qualified)
+        (swap! types/struct-instances dissoc qualified)))))
 
 (deftest test-struct-usage-errors
   (testing "a struct value cannot be compared"
@@ -2385,3 +2386,130 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown struct type"
                           (compiler/define-proc! "clodin.compiler" "ghost-struct"
                             ['value] ['NotDefinedAnywhere] '[1] nil false)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Generic structs and slices
+;;; ---------------------------------------------------------------------------
+
+(struct [Box :T]
+  :value :T)
+
+(struct [Pair :A :B]
+  :first :A
+  :second :B)
+
+(struct View
+  :pointer [:i64 :*]
+  :length :i64)
+
+(defproc box-value [x :i64] :i64
+  (let [box [Box :i64 {:value x}]]
+    (:value box)))
+
+(defproc zeroed-box-value [] :i64
+  (let [box [Box :i64] :zeroed]
+    (:value box)))
+
+(defproc box-pointer-value [pointer [[Box :i64] :*]] :i64
+  (:value pointer))
+
+(defproc pair-second [pointer [[Pair :i64 :f32] :*]] :f32
+  (:second pointer))
+
+(defproc slice-info [pointer [:i64 :*] length :i64] :i64
+  (let [slice (to-slice pointer length)]
+    (+ (* 100 (:length slice)) (slice-get slice 0))))
+
+(defproc fill-slice [pointer [:i32 :*] length :i64] :i32
+  (let [slice [Slice :i32] (to-slice pointer length)
+        index :i64 0]
+    (while (< index (:length slice))
+      (slice-set slice index (to-i32 index))
+      (set index (+ index 1)))
+    (slice-get slice (- length 1))))
+
+(defproc slice-sum-of-pointer [pointer [:i64 :*] length :i64] :i64
+  (let [slice (to-slice pointer length)
+        sum :i64 0
+        index :i64 0]
+    (while (< index (:length slice))
+      (set sum (+ sum (slice-get slice index)))
+      (set index (+ index 1)))
+    sum))
+
+(defproc position-slice-x [pointer [Position :*] length :i64] :f32
+  (:x (slice-get (to-slice pointer length) 0)))
+
+(defproc view-first [pointer [:i64 :*] length :i64] :i64
+  (let [view [View {:pointer pointer :length length}]]
+    (slice-get view 0)))
+
+(defproc slice-get-out-of-range [pointer [:i64 :*] length :i64 index :i64] :i64
+  (slice-get (to-slice pointer length) index))
+
+(defproc slice-bounds [] :i64
+  (+ (size-of [Slice :i64]) (size-of [Pair :i64 :f32])))
+
+(deftest test-generic-structs
+  (testing "an instantiation literal and field access"
+    (is (= 42 (box-value 42)))
+    (is (= 0 (zeroed-box-value)))
+    (is (= 7 (let [arena (Arena/ofShared)
+                   box (.allocate arena 8)]
+               (try
+                 (.setAtIndex box ValueLayout/JAVA_LONG 0 7)
+                 (box-pointer-value box)
+                 (finally
+                   (.close arena)))))))
+  (testing "each instantiation has its own field types and layout"
+    (is (= 32 (slice-bounds)))
+    (let [arena (Arena/ofShared)
+          pair (.allocate arena 16)]
+      (try
+        (.setAtIndex pair ValueLayout/JAVA_LONG 0 1)
+        (.setAtIndex pair ValueLayout/JAVA_FLOAT 2 2.5)
+        (is (= 2.5 (pair-second pair)))
+        (finally
+          (.close arena))))))
+
+(deftest test-slices
+  (testing "to-slice builds the view and slice-get reads it"
+    (let [arena (Arena/ofShared)
+          values (.allocate arena 16)]
+      (try
+        (.setAtIndex values ValueLayout/JAVA_LONG 0 7)
+        (.setAtIndex values ValueLayout/JAVA_LONG 1 9)
+        (is (= 207 (slice-info values 2)))
+        (is (= 16 (slice-sum-of-pointer values 2)))
+        (finally
+          (.close arena)))))
+  (testing "slice-set writes through the view"
+    (let [arena (Arena/ofShared)
+          values (.allocate arena 16)]
+      (try
+        (is (= 3 (fill-slice values 4)))
+        (is (= 0 (.getAtIndex values ValueLayout/JAVA_INT 0)))
+        (is (= 3 (.getAtIndex values ValueLayout/JAVA_INT 3)))
+        (finally
+          (.close arena)))))
+  (testing "a slice of structs reads its elements"
+    (let [arena (Arena/ofShared)
+          positions (.allocate arena 8)]
+      (try
+        (.setAtIndex positions ValueLayout/JAVA_FLOAT 0 1.25)
+        (.setAtIndex positions ValueLayout/JAVA_FLOAT 1 2.5)
+        (is (= 1.25 (position-slice-x positions 1)))
+        (finally
+          (.close arena)))))
+  (testing "the check works for any struct with :pointer and :length"
+    (let [arena (Arena/ofShared)
+          values (.allocate arena 8)]
+      (try
+        (.setAtIndex values ValueLayout/JAVA_LONG 0 11)
+        (is (= 11 (view-first values 1)))
+        (finally
+          (.close arena))))))
+
+(deftest test-slice-bounds-trap
+  (let [ir ((requiring-resolve 'clodin.inspect/llvm-ir) "slice-get-out-of-range")]
+    (is (string/includes? ir "llvm.trap"))))

@@ -942,15 +942,17 @@ The following are intentionally outside the core for now:
 - generic structs with length parameters
 
 The current compiler provides scalar types, pointers, typed pointers, structs
-with a C-compatible layout, procedures, variables, `let`, `set`, `if`,
-`while`, `extern`, printing, raw memory access and JIT execution. The next
-implementation work is the rest of the aggregate layer: aliases, fixed arrays
-and `to-slice`, then the base-library `Slice`/`String` layer. Generic
-procedures, overloading and the remaining integer widths belong to the same
-stage because the examples use generic buffer and slice procedures. A struct
-value is emitted and passed natively, but it does not cross the JVM boundary
-yet: the compiler skips the downcall handle for a signature that contains one
-and `invoke-procedure` refuses it.
+and generic structs with a C-compatible layout, procedures, variables, `let`,
+`set`, `if`, `while`, `extern`, printing, raw memory access, JIT execution,
+`to-slice` and the checked `Slice` accessors `slice-get`/`slice-set` (macros
+until generic procedures exist). The next implementation work is the rest of
+the aggregate layer: aliases, fixed arrays and the one-argument `to-slice`,
+then the base-library `String` layer. Generic procedures, overloading and the
+remaining integer widths belong to the same stage because the examples use
+generic buffer and slice procedures. A struct value, and therefore a slice, is
+emitted and passed natively, but it does not cross the JVM boundary yet: the
+compiler skips the downcall handle for a signature that contains one and
+`invoke-procedure` refuses it.
 
 ## Notes on choices and current compiler differences
 

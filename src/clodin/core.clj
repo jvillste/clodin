@@ -7,7 +7,10 @@
   that namespace. A procedure here is ordinary clodin code, so it is
   compiled, reloaded and linked like any other. A macro here is a derived
   form: if, when and while lower control flow to branch, label, goto, ssa
-  and phi, and buffer-get and buffer-set scale an index by the element size.
+  and phi, buffer-get and buffer-set scale an index by the element size, and
+  slice-get and slice-set check an index against the Slice length and trap
+  outside it. Slice itself is the base-library generic struct that views a
+  typed pointer and a length.
 
   The public procedures are not, is-null, sqrt, abs and the generated min and
   max overloads. Everything else here is a defproc- helper that a macro above
@@ -22,9 +25,9 @@
   only the final write crosses into the JVM."
   ;; The clodin procedures named abs and not replace clojure.core/abs and
   ;; clojure.core/not in this namespace.
-  (:refer-clojure :exclude [abs not min max while])
+  (:refer-clojure :exclude [abs not min max while struct])
   (:require [clodin.compiler :as compiler
-             :refer [defproc defproc- defvar extern macro]]
+             :refer [defproc defproc- defvar extern macro struct]]
             [clodin.names :as names]
             [clodin.types :as types]))
 
@@ -33,6 +36,16 @@
 
 (defproc is-null [value :ptr]
   (= value (to-pointer 0)))
+
+;; Slice is the base-library view of a typed pointer and a length. It is a
+;; generic struct, so a slice of f32 is [Slice :f32] and (:pointer slice) is
+;; [:f32 :*]. to-slice in the compiler builds one from an arena pointer, and
+;; slice-get and slice-set below check the index against :length. A struct in
+;; another namespace with the same :pointer and :length fields works with the
+;; macros too, so a library can expose its own slice-like view.
+(struct [Slice :T]
+  :pointer [:T :*]
+  :length :i64)
 
 ;; if is a macro over branch, labels, SSA values and phi. The macro sees
 ;; whether its position needs a value and what type it expects.
@@ -117,6 +130,50 @@
                 (~'pointer-add ~pointer
                                (~'* ~index ~(compiler/element-size type)))
                 ~value))))
+
+;; slice-get and slice-set check the index against the slice length and trap
+;; instead of reading or writing outside the view. They are macros rather than
+;; procedures because the element type comes from the slice type and generic
+;; procedures do not exist yet; each binds the slice and the index once, so a
+;; call expression is evaluated once. The check is two comparisons and the
+;; branch is the same shape the print runtime uses for its writer pointer.
+(defn- slice-element-type-of
+  "The element type of the slice an argument form produces, or nil when it is
+  not a slice. Used by slice-get and slice-set while they expand."
+  [environment slice-form]
+  (types/slice-element-type (compiler/macro-form-type environment slice-form)))
+
+(macro ^:no-clojure-wrapper slice-get [slice index]
+  (let [slice-name (gensym "slice")
+        index-name (gensym "index")]
+    (when-not (slice-element-type-of &env slice)
+      (throw (ex-info (str "slice-get expects a slice: a struct with a"
+                           " :pointer field of a typed pointer and a :length"
+                           " :i64 field")
+                      {:slice slice})))
+    `(let [~slice-name ~slice
+           ~index-name :i64 ~index]
+       (if (< ~index-name 0)
+         (trap)
+         (if (>= ~index-name (:length ~slice-name))
+           (trap)
+           (buffer-get (:pointer ~slice-name) ~index-name))))))
+
+(macro ^:no-clojure-wrapper slice-set [slice index value]
+  (let [slice-name (gensym "slice")
+        index-name (gensym "index")]
+    (when-not (slice-element-type-of &env slice)
+      (throw (ex-info (str "slice-set expects a slice: a struct with a"
+                           " :pointer field of a typed pointer and a :length"
+                           " :i64 field")
+                      {:slice slice})))
+    `(let [~slice-name ~slice
+           ~index-name :i64 ~index]
+       (if (< ~index-name 0)
+         (trap)
+         (if (>= ~index-name (:length ~slice-name))
+           (trap)
+           (buffer-set (:pointer ~slice-name) ~index-name ~value))))))
 
 ;; LLVM intrinsics are declared like any other external function. The suffix
 ;; names the overload, so llvm.minnum.f64 is the f64 version of llvm.minnum.

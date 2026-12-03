@@ -46,9 +46,16 @@
   struct, and (set-field place :field value) writes one field of a struct
   local, a pointer or a nested field. [Name {…}], [Name :zeroed] and
   [Name :uninitialized] build a struct value, where an unspecified field of
-  the map form is zero. A struct value does not cross the JVM downcall
-  boundary yet, so a procedure called from Clojure takes and returns pointers
-  to structs; native calls pass struct values by value.
+  the map form is zero. A struct name may take type parameters, so
+  (struct [Slice :T] ...) is generic and a slice of f32 is [Slice :f32]. A
+  struct value does not cross the JVM downcall boundary yet, so a procedure
+  called from Clojure takes and returns pointers to structs; native calls pass
+  struct values by value.
+
+  (to-slice pointer length) builds the base-library [Slice T] view of a typed
+  pointer and an :i64 length. slice-get and slice-set, macros in clodin.core,
+  check an index against that length and trap outside it. The one-argument
+  to-slice, which views a fixed array place, waits for fixed arrays.
 
   External C functions are declared with extern, for example
   (extern printf [:ptr] :i32 :varargs). The JIT resolves the symbol from the
@@ -209,7 +216,7 @@
 
 (declare compile-expression compile-body compile-statement compile-do
          form-type body-form-type resolve-overload-for-forms
-         macroexpand-clodin-form type-name)
+         macroexpand-clodin-form type-name binding-groups)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Module state
@@ -1415,15 +1422,61 @@
     (llvm/build-unreachable builder)
     [(assoc state :terminated? true :result-value nil :return-type nil) nil nil]))
 
+(defn- base-slice-type
+  "The [Slice T] type of the base library for one element type. to-slice and
+  the slice macros always mean clodin.core/Slice, even when a namespace
+  defines a struct called Slice."
+  [element-type]
+  (types/resolve-type names/core-namespace
+                      [(symbol names/core-namespace "Slice") element-type]))
+
+(defn- compile-to-slice
+  "Compiles (to-slice pointer length), the [Slice T] view of a typed pointer
+  and an :i64 length. It checks neither that the pointer and length describe
+  valid storage nor that the length is non-negative. The one-argument form
+  builds a slice from a fixed array place, which does not exist yet."
+  [state environment expression]
+  (when-not (= 3 (count expression))
+    (throw (ex-info (str "to-slice expects (to-slice pointer length); the"
+                         " one-argument form needs fixed arrays")
+                    {:expression expression})))
+  (let [[pointer-form length-form] (rest expression)
+        [state pointer pointer-type]
+        (compile-expression state environment pointer-form)]
+    (when-not (types/typed-pointer? pointer-type)
+      (throw (ex-info (str "to-slice expects a typed pointer such as [T :*],"
+                           " got " (type-name pointer-type))
+                      {:type pointer-type})))
+    (let [[state length length-type]
+          (compile-expression state environment length-form :i64)]
+      (when-not (= :i64 length-type)
+        (throw (ex-info (str "to-slice expects an :i64 length, got "
+                             (type-name length-type))
+                        {:type length-type})))
+      (let [slice-type (base-slice-type (types/pointee-type pointer-type))
+            context (:context state)
+            slice-llvm-type (llvm/type-for context slice-type)
+            pointer-index (types/field-index slice-type :pointer)
+            length-index (types/field-index slice-type :length)
+            with-pointer (llvm/build-insert-value
+                          (:builder state)
+                          (llvm/const-null slice-llvm-type)
+                          pointer pointer-index (:arena state))
+            value (llvm/build-insert-value (:builder state) with-pointer length
+                                           length-index (:arena state))]
+        [state value slice-type]))))
+
 (defn- struct-literal-form?
-  "True for [StructName initializer], where the initializer is a field map,
-  :zeroed or :uninitialized. A typed pointer vector starts with a type, not
-  with a struct name symbol, so the two vector forms cannot be confused."
+  "True for [StructName type-arg... initializer], where the initializer is a
+  field map, :zeroed or :uninitialized. A plain struct has no type arguments,
+  so [Position {:x 1.0}] has two elements; a generic one has one element per
+  type argument before the initializer. A type vector never ends in a map or
+  an initializer keyword, so the two forms cannot be confused."
   [form]
   (and (vector? form)
-       (= 2 (count form))
+       (>= (count form) 2)
        (types/struct-name-form? (first form))
-       (let [initializer (second form)]
+       (let [initializer (peek form)]
          (or (map? initializer)
              (= :zeroed initializer)
              (= :uninitialized initializer)))))
@@ -1450,8 +1503,13 @@
   map is evaluated in declaration order. :zeroed and :uninitialized are the
   whole-struct initializers."
   [state environment expression]
-  (let [[struct-name initializer] expression
-        struct-type (types/resolve-type (:namespace state) struct-name)
+  (let [struct-name (first expression)
+        initializer (peek expression)
+        type-argument-forms (subvec expression 1 (dec (count expression)))
+        struct-form (if (seq type-argument-forms)
+                      (into [struct-name] type-argument-forms)
+                      struct-name)
+        struct-type (types/resolve-type (:namespace state) struct-form)
         llvm-type (llvm/type-for (:context state) struct-type)]
     (cond
       (= initializer :zeroed)
@@ -2039,12 +2097,14 @@
 
 (defn- type-form?
   "True when form is written as a type rather than as an expression: a
-  scalar keyword, :void or a pointer vector. Used to recognize an optional
-  type in a position that could otherwise hold a value."
+  scalar keyword, :void, a pointer vector, a struct name or a generic struct
+  instantiation. Used to recognize an optional type in a position that could
+  otherwise hold a value."
   [form]
   (or (keyword? form)
       (and (vector? form) (seq form) (= :* (peek form)))
-      (types/struct-name-form? form)))
+      (types/struct-name-form? form)
+      (types/struct-instantiation-form? form)))
 
 (defn- validate-ssa-type
   "Checks that type is a value type an SSA value may have."
@@ -2248,6 +2308,7 @@
                                                   "size-of" types/type-size)
          (= operator 'align-of) (compile-type-size state expression
                                                    "align-of" types/type-alignment)
+         (= operator 'to-slice) (compile-to-slice state environment expression)
          (= operator 'trap) (compile-trap state environment expression)
          (= operator 'let) (compile-let state environment expression true)
          (= operator 'set) (compile-set state environment expression)
@@ -2330,7 +2391,7 @@
   with one of these names is reachable only by its qualified name."
   '#{+ - * / < <= > >= = do label goto branch let set load store
      pointer-add to-pointer to-float to-f32 to-i32 to-i64 stack-allocate
-     pointer-call ssa phi cast size-of align-of set-field trap})
+     pointer-call ssa phi cast size-of align-of set-field to-slice trap})
 
 (def ^:private form-type-rules
   "How form-type types a compiler form whose result type is fixed or comes
@@ -2374,7 +2435,7 @@
   form itself: the element type of a memory access, the body of a let, the
   sequence of a do, a phi's type, a cast target and the signature of a
   pointer call."
-  '#{load let do pointer-call phi cast})
+  '#{load let do pointer-call phi cast to-slice})
 
 (deftest test-form-type-rules-cover-every-compiler-form
   (is (= compiler-forms
@@ -2399,13 +2460,21 @@
       (float? form) :f64
       (boolean? form) :boolean
       (string? form) :ptr
-      (symbol? form) (or (:type (get environment form))
+      (symbol? form) (or (when-let [local-type (:type (get environment form))]
+                           (types/resolve-type referring-namespace local-type))
                          (some-> (resolve-global-name referring-namespace form)
                                  globals/global-type)
                          (when (types/struct-name-form? form)
                            (types/resolve-type referring-namespace form)))
       (vector? form) (when (struct-literal-form? form)
-                       (types/resolve-type referring-namespace (first form)))
+                       (let [struct-name (first form)
+                             type-argument-forms
+                             (subvec form 1 (dec (count form)))]
+                         (types/resolve-type
+                          referring-namespace
+                          (if (seq type-argument-forms)
+                            (into [struct-name] type-argument-forms)
+                            struct-name))))
       (seq? form)
       (let [operator (first form)]
         (cond
@@ -2473,15 +2542,29 @@
               (when (= 3 (count form))
                 (types/resolve-type referring-namespace (nth form 2)))
 
+              (= operator 'to-slice)
+              (let [arguments (rest form)]
+                (when (= 2 (count arguments))
+                  (let [pointer-type (form-type environment (first arguments))]
+                    (when (types/typed-pointer? pointer-type)
+                      (base-slice-type (types/pointee-type pointer-type))))))
+
               (= operator 'let)
               (let [[_ bindings & inner-body] form
-                    environment (reduce (fn [environment [name declared-type _]]
-                                          (assoc environment name
-                                                 {:type (types/resolve-type
-                                                         referring-namespace
-                                                         declared-type)}))
-                                        environment
-                                        (partition 3 bindings))]
+                    environment
+                    (if (vector? bindings)
+                      (reduce (fn [environment [name declared-type value-form]]
+                                (let [type (or declared-type
+                                               (form-type environment
+                                                          value-form))]
+                                  (if type
+                                    (assoc environment name
+                                           {:type (types/resolve-type
+                                                   referring-namespace type)})
+                                    environment)))
+                              environment
+                              (binding-groups bindings))
+                      environment)]
                 (body-form-type environment inner-body))
 
               (= operator 'pointer-call)
@@ -2879,11 +2962,16 @@
      :else form)))
 
 (defn macro-form-type
-  "The clodin type a macro argument form produces, after macro expansion.
-  Used by macros that need to choose a statement or value expansion."
+  "The clodin type a macro argument form produces, after macro expansion. A
+  struct name in a declared binding is resolved in the namespace the form
+  appears in, so a macro sees the canonical type before elaboration. Used by
+  macros that need to choose a statement or value expansion, and by the slice
+  macros to find their element type."
   [environment form]
-  (form-type environment
-             (macroexpand-clodin-form environment form true nil)))
+  (when-let [type (form-type environment
+                             (macroexpand-clodin-form environment form
+                                                      true nil))]
+    (types/resolve-type (get environment ::namespace) type)))
 
 (defn- annotate-top-level-expansion
   "Marks the top-level forms an expansion produced and descends into a do
@@ -4607,60 +4695,83 @@
          (clojure.core/defmacro ~name ~params ~@body)
          (register-macro! ~namespace ~(str name))))))
 
+(defn- split-struct-name
+  "Splits the name part of a struct form into [name type-parameters]. The
+  generic form is (struct [Name :T ...] ...); a plain struct is a bare name."
+  [name-form]
+  (if (vector? name-form)
+    [(first name-form) (vec (rest name-form))]
+    [name-form []]))
+
 (defn- register-struct-type!
-  "Registers a struct declared with the struct form. The name must be an
-  unqualified upper-case symbol; the fields are keyword, type pairs in layout
-  order, and their types resolve in the declaring namespace."
-  [defining-namespace name field-forms]
-  (when-not (symbol? name)
-    (throw (ex-info "Struct name must be a symbol" {:name name})))
-  (when (namespace name)
-    (throw (ex-info (str "A struct name is unqualified; it is defined in "
-                         defining-namespace)
-                    {:name name :namespace defining-namespace})))
-  (when-not (types/struct-name-form? name)
-    (throw (ex-info (str "A struct name must start with an upper-case letter,"
-                         " got " name)
-                    {:name name})))
-  (when (odd? (count field-forms))
-    (throw (ex-info "Struct fields must come in keyword, type pairs"
-                    {:name name :fields (vec field-forms)})))
-  (let [short-name (str name)
-        qualified-name (names/qualified-name defining-namespace short-name)
-        qualified (symbol defining-namespace short-name)]
-    (names/valid-short-name! "Struct" short-name)
-    (locking compile-lock
-      (when (seq (procedure-entries-for-name qualified-name))
-        (throw (ex-info (str "Struct " qualified-name
-                             " conflicts with a procedure of the same name")
-                        {:struct qualified})))
-      (when (get @macro-registry qualified-name)
-        (throw (ex-info (str "Struct " qualified-name
-                             " conflicts with a macro of the same name")
-                        {:struct qualified})))
-      (when (globals/entry qualified-name)
-        (throw (ex-info (str "Struct " qualified-name
-                             " conflicts with a global of the same name")
-                        {:struct qualified})))
-      (types/begin-struct! qualified)
-      (try
-        (let [fields (mapv (fn [[field type-form]]
-                             (when-not (keyword? field)
-                               (throw (ex-info
-                                       (str "A struct field name must be a"
-                                            " keyword, got " (pr-str field))
-                                       {:struct qualified :field field})))
-                             [field (types/resolve-type defining-namespace type-form)])
-                           (partition 2 field-forms))
-              field-names (mapv first fields)]
-          (when-not (= (count field-names) (count (distinct field-names)))
-            (throw (ex-info (str "Struct " qualified " repeats a field name")
-                            {:struct qualified :fields field-names})))
-          (types/register-struct! qualified fields))
-        (catch Throwable error
-          (types/abandon-struct! qualified)
-          (throw error))))
-    nil))
+  "Registers a struct declared with the struct form. The name is an
+  unqualified upper-case symbol, optionally with type parameters in the same
+  vector; the fields are keyword, type pairs in layout order, and their types
+  resolve in the declaring namespace."
+  [defining-namespace name-form field-forms]
+  (let [[name type-parameters] (split-struct-name name-form)]
+    (when-not (symbol? name)
+      (throw (ex-info "Struct name must be a symbol" {:name name})))
+    (when (namespace name)
+      (throw (ex-info (str "A struct name is unqualified; it is defined in "
+                           defining-namespace)
+                      {:name name :namespace defining-namespace})))
+    (when-not (types/struct-name-form? name)
+      (throw (ex-info (str "A struct name must start with an upper-case letter,"
+                           " got " name)
+                      {:name name})))
+    (doseq [parameter type-parameters]
+      (when-not (keyword? parameter)
+        (throw (ex-info (str "A struct type parameter must be a keyword, got "
+                             (pr-str parameter))
+                        {:name name :type-parameter parameter})))
+      (when (or (contains? types/scalar-types parameter) (= :void parameter))
+        (throw (ex-info (str "The struct type parameter " parameter
+                             " shadows a built-in type")
+                        {:name name :type-parameter parameter}))))
+    (when-not (= (count type-parameters) (count (distinct type-parameters)))
+      (throw (ex-info (str "Struct " name " repeats a type parameter")
+                      {:name name :type-parameters type-parameters})))
+    (when (odd? (count field-forms))
+      (throw (ex-info "Struct fields must come in keyword, type pairs"
+                      {:name name :fields (vec field-forms)})))
+    (let [short-name (str name)
+          qualified-name (names/qualified-name defining-namespace short-name)
+          qualified (symbol defining-namespace short-name)]
+      (names/valid-short-name! "Struct" short-name)
+      (locking compile-lock
+        (when (seq (procedure-entries-for-name qualified-name))
+          (throw (ex-info (str "Struct " qualified-name
+                               " conflicts with a procedure of the same name")
+                          {:struct qualified})))
+        (when (get @macro-registry qualified-name)
+          (throw (ex-info (str "Struct " qualified-name
+                               " conflicts with a macro of the same name")
+                          {:struct qualified})))
+        (when (globals/entry qualified-name)
+          (throw (ex-info (str "Struct " qualified-name
+                               " conflicts with a global of the same name")
+                          {:struct qualified})))
+        (types/begin-struct! qualified type-parameters)
+        (try
+          (let [fields (mapv (fn [[field field-type-form]]
+                               (when-not (keyword? field)
+                                 (throw (ex-info
+                                         (str "A struct field name must be a"
+                                              " keyword, got " (pr-str field))
+                                         {:struct qualified :field field})))
+                               [field (types/resolve-type defining-namespace
+                                                          field-type-form)])
+                             (partition 2 field-forms))
+                field-names (mapv first fields)]
+            (when-not (= (count field-names) (count (distinct field-names)))
+              (throw (ex-info (str "Struct " qualified " repeats a field name")
+                              {:struct qualified :fields field-names})))
+            (types/register-struct! qualified type-parameters fields))
+          (catch Throwable error
+            (types/abandon-struct! qualified)
+            (throw error))))
+      nil)))
 
 (defmacro struct
   "Declares a struct type with a C-compatible layout.
@@ -4669,20 +4780,30 @@
     :name :ptr
     :age :i32)
 
+  (struct [Slice :T]
+    :pointer [:T :*]
+    :length :i64)
+
   Fields are keyword, type pairs in layout order; each field starts at the
   next offset that satisfies its alignment and the size is rounded up to the
   largest field alignment. A struct is a value type: assigning it, passing it
   or returning it copies the bytes, and a typed pointer to a struct is how a
   caller observes a mutation. A struct may refer to itself through a pointer.
 
+  A name vector declares a generic struct: the upper-case keywords after the
+  name are type parameters, written as :T, and the type is used as [Slice :f32]
+  with one type argument per parameter. Every instantiation is laid out and
+  emitted separately.
+
   The type is named by the upper-case symbol in every type position; an
   unqualified name resolves to the defining namespace first and clodin.core
   second, like a procedure. A struct value does not cross the JVM downcall
   boundary yet, so a procedure called from Clojure takes and returns pointers
-  to structs. A redefinition with the same fields is a no-op; changing a
-  layout is refused because already emitted bodies keep the old one."
-  [name & field-forms]
-  (register-struct-type! (str *ns*) name field-forms)
+  to structs. A redefinition with the same parameters and fields is a no-op;
+  changing a layout is refused because already emitted bodies keep the old
+  one."
+  [name-form & field-forms]
+  (register-struct-type! (str *ns*) name-form field-forms)
   nil)
 
 (defn- defproc-form

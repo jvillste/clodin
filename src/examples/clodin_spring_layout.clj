@@ -112,16 +112,16 @@
 ;; node one indexing unit, so the interleaved 2*node / 2*node+1 stride
 ;; arithmetic disappears from the physics.
 (struct Position
-        :x :f32
-        :y :f32)
+  :x :f32
+  :y :f32)
 
 (defproc- repulsive-displacement!
   ;; Writes the displacement that the repulsion of all other nodes causes on
-  ;; the node at node-index into its slot of the displacement-scratch buffer.
+  ;; the node at node-index into its slot of the displacement-scratch slice.
   ;; The node repels itself by zero (the displacement is multiplied by a zero
   ;; difference), so every node can be visited in one loop.
-  [positions [Position :*] displacement-scratch [Position :*] node-count :i64 node-distance :f32 node-index :i64]
-  (let [position (buffer-get positions node-index)
+  [positions [Slice Position] displacement-scratch [Slice Position] node-distance :f32 node-index :i64]
+  (let [position (slice-get positions node-index)
         x (:x position)
         y (:y position)
         ;; An untyped binding is typed from its value. The accumulators start
@@ -132,8 +132,8 @@
     ;; ideal-squared does not change in the loop, so an ssa value keeps it in
     ;; one register instead of a stack slot.
     (ssa ideal-squared (* node-distance node-distance))
-    (for-index other-index 0 node-count
-      (let [other (buffer-get positions other-index)
+    (for-index other-index 0 (:length positions)
+      (let [other (slice-get positions other-index)
             difference-x (- x (:x other))
             difference-y (- y (:y other))
             distance-squared (+ (* difference-x difference-x)
@@ -143,25 +143,27 @@
             scale (/ ideal-squared (max 1.0e-18 distance-squared))]
         (set displacement-x (+ displacement-x (* difference-x scale)))
         (set displacement-y (+ displacement-y (* difference-y scale)))))
-    (buffer-set displacement-scratch node-index
-                [Position {:x displacement-x :y displacement-y}])))
+    (slice-set displacement-scratch node-index
+               [Position {:x displacement-x :y displacement-y}])))
 
 (defproc- attraction-displacement!
   ;; Adds the displacement that the attraction of the dependencies of the node
-  ;; at node-index causes on it to its slot of the displacement-scratch
-  ;; buffer, which must already contain the repulsion displacement.
-  [positions [Position :*] displacement-scratch [Position :*] offsets [:i64 :*] indices [:i64 :*] node-index :i64 node-distance :f32]
-  (let [position (buffer-get positions node-index)
+  ;; at node-index causes on it to its slot of the displacement-scratch slice,
+  ;; which must already contain the repulsion displacement. The CSR offsets
+  ;; and indices are slices too, so the neighbour range comes from the data
+  ;; instead of a count threaded through every call.
+  [positions [Slice Position] displacement-scratch [Slice Position] offsets [Slice :i64] indices [Slice :i64] node-index :i64 node-distance :f32]
+  (let [position (slice-get positions node-index)
         x (:x position)
         y (:y position)
-        neighbour-start (buffer-get offsets node-index)
-        neighbour-end (buffer-get offsets (+ node-index 1))
-        displacement (buffer-get displacement-scratch node-index)
+        neighbour-start (slice-get offsets node-index)
+        neighbour-end (slice-get offsets (+ node-index 1))
+        displacement (slice-get displacement-scratch node-index)
         displacement-x (:x displacement)
         displacement-y (:y displacement)]
     (for-index neighbour-slot neighbour-start neighbour-end
-      (let [neighbour-index (buffer-get indices neighbour-slot)
-            neighbour (buffer-get positions neighbour-index)
+      (let [neighbour-index (slice-get indices neighbour-slot)
+            neighbour (slice-get positions neighbour-index)
             difference-x (- x (:x neighbour))
             difference-y (- y (:y neighbour))
             distance (max 1.0e-9
@@ -170,21 +172,22 @@
             scale (/ distance node-distance)]
         (set displacement-x (- displacement-x (* difference-x scale)))
         (set displacement-y (- displacement-y (* difference-y scale)))))
-    (buffer-set displacement-scratch node-index
-                [Position {:x displacement-x :y displacement-y}])))
+    (slice-set displacement-scratch node-index
+               [Position {:x displacement-x :y displacement-y}])))
 
-(defproc step-layout-native
-  ;; One step of the simulation: computes the combined displacement of every
-  ;; node into the displacement-scratch buffer, then moves the nodes by their
-  ;; displacements limited to the temperature, so that the layout settles
-  ;; down instead of oscillating.
-  [positions [Position :*] displacement-scratch [Position :*] offsets [:i64 :*] indices [:i64 :*] node-count :i64 node-distance :f32 temperature :f32]
-  (for-index node-index 0 node-count
-    (repulsive-displacement! positions displacement-scratch node-count node-distance node-index)
+(defproc- step-layout-slices
+  ;; One step of the physics on slices: compute the combined displacement of
+  ;; every node into the displacement-scratch slice, then move the nodes by
+  ;; their displacements limited to the temperature, so that the layout
+  ;; settles down instead of oscillating. The node count comes from the slice
+  ;; length.
+  [positions [Slice Position] displacement-scratch [Slice Position] offsets [Slice :i64] indices [Slice :i64] node-distance :f32 temperature :f32]
+  (for-index node-index 0 (:length positions)
+    (repulsive-displacement! positions displacement-scratch node-distance node-index)
     (attraction-displacement! positions displacement-scratch offsets indices node-index node-distance))
-  (for-index node-index 0 node-count
-    (let [position (buffer-get positions node-index)
-          displacement (buffer-get displacement-scratch node-index)
+  (for-index node-index 0 (:length positions)
+    (let [position (slice-get positions node-index)
+          displacement (slice-get displacement-scratch node-index)
           displacement-x (:x displacement)
           displacement-y (:y displacement)
           length (sqrt (+ (* displacement-x displacement-x)
@@ -195,21 +198,41 @@
           scale :f32 (if (< length 1.0e-9)
                        0.0
                        (/ (min length temperature) length))]
-      (buffer-set positions node-index
-                  [Position {:x (+ (:x position) (* displacement-x scale))
-                             :y (+ (:y position) (* displacement-y scale))}]))))
+      (slice-set positions node-index
+                 [Position {:x (+ (:x position) (* displacement-x scale))
+                            :y (+ (:y position) (* displacement-y scale))}]))))
+
+(defproc step-layout-native
+  ;; One step of the simulation, the entry point the JVM and the UI call. The
+  ;; signature keeps the arena pointers because a slice value cannot cross the
+  ;; JVM boundary yet; the slices are built once here and the physics runs on
+  ;; them. A slice-get or slice-set outside a slice traps instead of reading
+  ;; or writing memory next to it.
+  [positions [Position :*] displacement-scratch [Position :*] offsets [:i64 :*] indices [:i64 :*] node-count :i64 node-distance :f32 temperature :f32]
+  (step-layout-slices (to-slice positions node-count)
+                      (to-slice displacement-scratch node-count)
+                      (to-slice offsets (+ node-count 1))
+                      (to-slice indices (buffer-get offsets node-count))
+                      node-distance
+                      temperature))
 
 (defproc run-simulation-native
   ;; Runs the given number of steps of the spring layout simulation in place
   ;; on the positions buffer. The temperature starts high so that the nodes
-  ;; can find their places and cools down linearly to zero. Returns nothing;
-  ;; read the positions buffer afterwards.
+  ;; can find their places and cools down linearly to zero. The four slices
+  ;; are built once, so the whole cooling run indexes through them. Returns
+  ;; nothing; read the positions buffer afterwards.
   [positions [Position :*] displacement-scratch [Position :*] offsets [:i64 :*] indices [:i64 :*] node-count :i64 node-distance :f32 iterations :i64]
-  (let [initial-temperature (/ (* node-distance (sqrt (to-f32 node-count))) 2.0)]
+  (let [positions-slice (to-slice positions node-count)
+        displacement-slice (to-slice displacement-scratch node-count)
+        offsets-slice (to-slice offsets (+ node-count 1))
+        indices-slice (to-slice indices (buffer-get offsets node-count))
+        initial-temperature (/ (* node-distance (sqrt (to-f32 node-count))) 2.0)]
     (for-index iteration 0 iterations
       (let [temperature (* initial-temperature
                            (- 1.0 (/ (to-f32 iteration) (to-f32 iterations))))]
-        (step-layout-native positions displacement-scratch offsets indices node-count node-distance temperature)))))
+        (step-layout-slices positions-slice displacement-slice offsets-slice
+                            indices-slice node-distance temperature)))))
 
 (defn run-simulation!
   "Runs iterations of the native spring layout simulation in place on the

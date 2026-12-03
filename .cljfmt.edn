@@ -14,5 +14,6 @@
 ;; Consecutive blank lines are kept: the test files use two of them to
 ;; separate sections.
 {:extra-indents {macro [[:inner 0]]
+                 struct [[:inner 0]]
                  for-index [[:block 3]]}
  :remove-consecutive-blank-lines? false}
