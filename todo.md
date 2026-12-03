@@ -90,6 +90,9 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 - [ ] Add `break` and `continue` as macros over `label` and `goto`, with
       `gensym` labels for the enclosing loop.
 
+- [ ] Replace the `when` compiler form with a macro over `branch`, `do`
+      and `label`/`goto`, now that `if` is a macro. Keep it for now.
+
 - [ ] Replace the sqrt and abs compiler forms with overloaded procedures
       in clodin.core. min and max already are generated overloads.
 

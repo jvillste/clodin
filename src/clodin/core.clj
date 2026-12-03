@@ -15,13 +15,51 @@
   loads clodin.runtime."
   ;; A clodin procedure named not replaces clojure.core/not in this namespace.
   (:refer-clojure :exclude [not min max while])
-  (:require [clodin.compiler :refer [defproc extern macro]]))
+  (:require [clodin.compiler :as compiler
+            :refer [defproc extern macro]]))
 
 (defproc not [value :boolean]
   (= false value))
 
 (defproc is-null [value :ptr]
   (= value (to-pointer 0)))
+
+;; if is a macro over branch, labels, SSA values and phi. The macro sees
+;; whether its position needs a value and what type it expects.
+(macro ^:no-clojure-wrapper if [condition then else]
+  (let [value-needed? (::compiler/value-needed? &env)
+        expected-type (::compiler/expected-type &env)
+        then-type (compiler/macro-form-type &env then)
+        else-type (compiler/macro-form-type &env else)
+        value? (and value-needed?
+                    (or then-type else-type))
+        then-label (gensym "if-then")
+        else-label (gensym "if-else")
+        join-label (gensym "if-join")
+        then-value (gensym "if-then-value")
+        else-value (gensym "if-else-value")
+        type-args (if expected-type [expected-type] [])]
+    (if value?
+      `(do
+         (~'branch ~condition ~then-label ~else-label)
+         (~'label ~then-label)
+         (~'ssa ~then-value ~@type-args ~then)
+         (~'goto ~join-label)
+         (~'label ~else-label)
+         (~'ssa ~else-value ~@type-args ~else)
+         (~'goto ~join-label)
+         (~'label ~join-label)
+         (~'phi ~@type-args ~join-label
+                [~then-label ~then-value]
+                [~else-label ~else-value]))
+      `(do
+         (~'branch ~condition ~then-label ~else-label)
+         (~'label ~then-label)
+         ~then
+         (~'goto ~join-label)
+         (~'label ~else-label)
+         ~else
+         (~'label ~join-label)))))
 
 ;; LLVM intrinsics are declared like any other external function. The suffix
 ;; names the overload, so llvm.minnum.f64 is the f64 version of llvm.minnum.

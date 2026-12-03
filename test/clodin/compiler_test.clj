@@ -286,6 +286,12 @@
 (defproc macro-add-one [value :i64]
   (add-one value))
 
+(macro ^:no-clojure-wrapper no-wrapper-add [expression]
+  `(+ ~expression 1))
+
+(defproc macro-no-wrapper [value :i64]
+  (no-wrapper-add value))
+
 ;; A macro may generate a top-level do block of ordinary definitions.
 (macro define-constant-overloads [name value]
   `(do
@@ -356,6 +362,23 @@
     (label else-label)
     (ssa else-value :i64 7)
     (goto join-label)
+    (label join-label)
+    (phi :i64 join-label
+         [then-label then-value]
+         [else-label else-value])
+    (goto end-label)
+    (label end-label)
+    9))
+
+;; Neither arm branches to join, so the empty phi becomes unreachable and
+;; the following end label is reached from both arms.
+(defproc both-arms-diverge [flag :boolean] :i64
+  (do
+    (branch flag then-label else-label)
+    (label then-label)
+    (goto end-label)
+    (label else-label)
+    (goto end-label)
     (label join-label)
     (phi :i64 join-label
          [then-label then-value]
@@ -518,6 +541,10 @@
   (testing "& rest passes the remaining argument forms"
     (is (= 6 (macro-sum-three 1 2 3))))
 
+  (testing "^:no-clojure-wrapper registers without a Clojure macro var"
+    (is (= 6 (macro-no-wrapper 5)))
+    (is (nil? (ns-resolve 'clodin.compiler-test 'no-wrapper-add))))
+
   (testing "a qualified macro is visible from another namespace"
     (compiler/define-proc! "examples.other" "macro-qualified-caller"
       ['value] [:i64]
@@ -557,6 +584,10 @@
   (testing "a phi ignores an incoming edge from a diverging arm"
     (is (= 9 (divergence-aware-phi true)))
     (is (= 9 (divergence-aware-phi false))))
+
+  (testing "an empty phi emits unreachable when both arms diverge"
+    (is (= 9 (both-arms-diverge true)))
+    (is (= 9 (both-arms-diverge false))))
 
   (testing "the SSA value is a phi, not a stack temporary"
     (let [ir ((requiring-resolve 'clodin.inspect/llvm-ir) "ssa-if-i32")]
@@ -727,9 +758,10 @@
         (finally
           (.close arena)))))
   (testing "the stored AST carries the inferred type"
-    (is (= '[(let [chosen :i64 (if flag 1 2)] chosen)]
-           (:ast (get @compiler/procedure-registry
-                      "clodin.compiler-test/inferred-let-branch")))))
+    (let [let-form (first (:ast (get @compiler/procedure-registry
+                                      "clodin.compiler-test/inferred-let-branch")))]
+      (is (= 'let (first let-form)))
+      (is (= :i64 (nth (second let-form) 1)))))
   (testing "a value that produces no value cannot be inferred"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot infer the type"
                           (compiler/define-proc!
@@ -906,7 +938,7 @@
   (testing "mixing a value arm with a statement arm is a clear error"
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
-         #"arms must both produce a value of the same type"
+         #"ssa .* declares .* but its value has type"
          (compiler/define-proc! "clodin.compiler" "if-arm-mismatch" ['pointer] [:ptr]
            '[(if true 1 (store :i64 pointer 0))] :i64 false)))))
 
@@ -1738,12 +1770,12 @@
   (testing "value position still requires both arms to agree"
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
-         #"arms must both produce a value of the same type"
+         #"ssa .* declares .* but its value has type"
          (compiler/define-proc! "clodin.compiler" "statement-if-value-position" ['pointer] [:ptr]
            '[(if true 1 (store :i64 pointer 0))] :i64 false)))
     (is (thrown-with-msg?
          clojure.lang.ExceptionInfo
-         #"arms must both produce a value of the same type"
+         #"ssa .* declares .* but its value has type"
          (compiler/define-proc! "clodin.compiler" "statement-if-let-value" ['pointer] [:ptr]
            '[(let [value :i64 (if true 1 (store :i64 pointer 0))] value)]
            nil false)))))
