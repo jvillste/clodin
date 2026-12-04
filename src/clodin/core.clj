@@ -7,15 +7,17 @@
   that namespace. A procedure here is ordinary clodin code, so it is
   compiled, reloaded and linked like any other. A macro here is a derived
   form: if, when and while lower control flow to branch, label, goto, ssa
-  and phi, buffer-get and buffer-set scale an index by the element size, and
-  slice-get and slice-set check an index against the Slice length and trap
-  outside it. Slice itself is the base-library generic struct that views a
-  typed pointer and a length.
+  and phi, and print and println are variadic and lower each operand by its
+  type. buffer-get, buffer-set, slice-get and slice-set are generic
+  procedures, so the element type comes from the pointer or the Slice
+  instantiation, and Slice is the generic struct that views a typed pointer
+  and a length.
 
-  The public procedures are not, is-null, sqrt, abs and the generated min and
-  max overloads. Everything else here is a defproc- helper that a macro above
-  lowers to: the print procedures. Another namespace cannot name one, so the
-  public names are the language and the rest are implementation details.
+  The public procedures are not, is-null, sqrt, abs, buffer-get, buffer-set,
+  slice-get, slice-set and the generated min and max overloads. Everything
+  else here is a defproc- helper that a macro above lowers to: the print
+  procedures. Another namespace cannot name one, so the public names are the
+  language and the rest are implementation details.
 
   The file is written bottom up: the first procedures use only the few forms
   the compiler provides, and later ones build on the procedures above them.
@@ -97,86 +99,36 @@
        (~'goto ~end-label)
        (~'label ~end-label))))
 
-;; Buffer access is an index scaled by the element size plus a load or a
-;; store. A typed pointer carries the element type, so (buffer-get pointer
-;; index) and (buffer-set pointer index value) need nothing else; the
-;; four-argument spelling takes the type for an untyped :ptr. The size is a
-;; compiler type-layout fact, so the macros ask the compiler for it while
-;; they expand.
-(macro ^:no-clojure-wrapper buffer-get [pointer & arguments]
-  (if (= 1 (count arguments))
-    (let [element-type (types/pointee-type
-                        (compiler/macro-form-type &env pointer))
-          index (first arguments)]
-      `(~'load (~'pointer-add ~pointer
-                              (~'* ~index
-                                   ~(compiler/element-size element-type)))))
-    (let [[type index] arguments]
-      `(~'load ~type
-               (~'pointer-add ~pointer
-                              (~'* ~index ~(compiler/element-size type)))))))
+;; buffer-get and buffer-set index a typed pointer. They are generic
+;; procedures, so the element type is the pointee of the pointer and a new
+;; element type instantiates one specialization; the index is scaled by
+;; (size-of T). An untyped :ptr has no element type, so cast it to [T :*]
+;; before indexing it.
+(defproc buffer-get [pointer [:T :*] index :i64] :T
+  (load (pointer-add pointer (* index (size-of :T)))))
 
-(macro ^:no-clojure-wrapper buffer-set [pointer & arguments]
-  (if (= 2 (count arguments))
-    (let [element-type (types/pointee-type
-                        (compiler/macro-form-type &env pointer))
-          [index value] arguments]
-      `(~'store (~'pointer-add ~pointer
-                               (~'* ~index
-                                    ~(compiler/element-size element-type)))
-                ~value))
-    (let [[type index value] arguments]
-      `(~'store ~type
-                (~'pointer-add ~pointer
-                               (~'* ~index ~(compiler/element-size type)))
-                ~value))))
+(defproc buffer-set [pointer [:T :*] index :i64 value :T] :void
+  (store (pointer-add pointer (* index (size-of :T))) value))
 
 ;; slice-get and slice-set check the index against the slice length and trap
-;; instead of reading or writing outside the view. They are macros rather than
-;; generic procedures because a macro also works with any struct that has
-;; :pointer and :length fields, which a [Slice :T] parameter cannot express
-;; until shapes exist, and because the check inlines at the call site instead
-;; of crossing a procedure boundary. Each binds the slice and the index once,
-;; so a call expression is evaluated once.
-(defn- slice-element-type-of
-  "The element type of the slice an argument form produces, or nil when it is
-  not a slice. Used by slice-get and slice-set while they expand."
-  [environment slice-form]
-  (types/slice-element-type (compiler/macro-form-type environment slice-form)))
+;; instead of reading or writing outside the view. They are generic procedures
+;; over [Slice :T], so a call with a new element type instantiates one
+;; specialization and the bounds check is the same code for every element
+;; type. A shape would let one accessor also accept any other slice-shaped
+;; struct; until shapes exist the parameter is the concrete Slice.
+(defproc slice-get [slice [Slice :T] index :i64] :T
+  (if (< index 0)
+    (trap)
+    (if (>= index (:length slice))
+      (trap)
+      (buffer-get (:pointer slice) index))))
 
-;; slice# and index# are syntax-quote auto-gensyms. Clojure fixes an
-;; auto-gensym once per macro definition, so every expansion reuses the same
-;; symbol; that is fine for a let local, because a nested expansion only
-;; shadows the outer one. A label is function scoped instead, so the same
-;; symbol twice is a redefinition, which is why if, when and while call
-;; gensym at expansion time.
-(macro ^:no-clojure-wrapper slice-get [slice index]
-  (when-not (slice-element-type-of &env slice)
-    (throw (ex-info (str "slice-get expects a slice: a struct with a"
-                         " :pointer field of a typed pointer and a :length"
-                         " :i64 field")
-                    {:slice slice})))
-  `(let [slice# ~slice
-         index# :i64 ~index]
-     (if (< index# 0)
-       (trap)
-       (if (>= index# (:length slice#))
-         (trap)
-         (buffer-get (:pointer slice#) index#)))))
-
-(macro ^:no-clojure-wrapper slice-set [slice index value]
-  (when-not (slice-element-type-of &env slice)
-    (throw (ex-info (str "slice-set expects a slice: a struct with a"
-                         " :pointer field of a typed pointer and a :length"
-                         " :i64 field")
-                    {:slice slice})))
-  `(let [slice# ~slice
-         index# :i64 ~index]
-     (if (< index# 0)
-       (trap)
-       (if (>= index# (:length slice#))
-         (trap)
-         (buffer-set (:pointer slice#) index# ~value)))))
+(defproc slice-set [slice [Slice :T] index :i64 value :T] :void
+  (if (< index 0)
+    (trap)
+    (if (>= index (:length slice))
+      (trap)
+      (buffer-set (:pointer slice) index value))))
 
 ;; LLVM intrinsics are declared like any other external function. The suffix
 ;; names the overload, so llvm.minnum.f64 is the f64 version of llvm.minnum.

@@ -944,12 +944,12 @@ The following are intentionally outside the core for now:
 The current compiler provides scalar types, pointers, typed pointers, structs
 and generic structs with a C-compatible layout, generic procedures, variables,
 `let`, `set`, `if`, `while`, `extern`, printing, raw memory access, JIT
-execution, `to-slice` and the checked `Slice` accessors `slice-get`/`slice-set`
-(macros rather than generic procedures, so they accept any struct with
-`:pointer` and `:length` fields and inline the check). The next implementation
-work is the rest of the aggregate layer: aliases, fixed arrays, length
-parameters and the one-argument `to-slice`, then the base-library `String`
-layer. A struct value, and therefore a slice, is emitted
+execution, `to-slice` and the checked `Slice` accessors `slice-get`/`slice-set`.
+`buffer-get`, `buffer-set`, `slice-get` and `slice-set` are generic procedures
+in `clodin.core`, so each element type gets one specialization. The next
+implementation work is the rest of the aggregate layer: aliases, fixed arrays,
+length parameters and the one-argument `to-slice`, then the base-library
+`String` layer. A struct value, and therefore a slice, is emitted
 and passed natively, but it does not cross the JVM boundary yet: the compiler
 skips the downcall handle for a signature that contains one and
 `invoke-procedure` refuses it.

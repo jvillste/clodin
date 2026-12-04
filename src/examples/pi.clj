@@ -49,12 +49,12 @@
   (let [d :i64 (to-i64 decimals)
         n :i64 (+ d 2)
         length :i64 (/ (* 10 n) 3)
-        a :ptr (malloc (* (+ length 1) 8))
-        digits :ptr (malloc (* (+ n 2) 8))
+        a [:i64 :*] (cast (malloc (* (+ length 1) 8)) [:i64 :*])
+        digits [:i64 :*] (cast (malloc (* (+ n 2) 8)) [:i64 :*])
         index :i64 1]
     ;; a[1..length] = 2
     (while (<= index length)
-      (buffer-set a :i64 index 2)
+      (buffer-set a index 2)
       (set index (+ index 1)))
     (let [j :i64 1
           nines :i64 0
@@ -64,12 +64,12 @@
         (let [q :i64 0
               i :i64 length]
           (while (>= i 1)
-            (let [x :i64 (+ (* 10 (buffer-get a :i64 i)) (* q i))
+            (let [x :i64 (+ (* 10 (buffer-get a i)) (* q i))
                   divisor :i64 (- (* 2 i) 1)]
-              (buffer-set a :i64 i (- x (* divisor (/ x divisor))))
+              (buffer-set a i (- x (* divisor (/ x divisor))))
               (set q (/ x divisor)))
             (set i (- i 1)))
-          (buffer-set a :i64 1 (- q (* 10 (/ q 10))))
+          (buffer-set a 1 (- q (* 10 (/ q 10))))
           (set q (/ q 10))
           (let [is-nine :boolean (= q 9)
                 is-ten :boolean (= q 10)
@@ -81,34 +81,34 @@
                 new-nines :i64 (if is-nine (+ nines 1) 0)]
             (let [m :i64 0]
               (while (< m emit-head)
-                (buffer-set digits :i64 output-index head-value)
+                (buffer-set digits output-index head-value)
                 (set output-index (+ output-index 1))
                 (set m (+ m 1))))
             (let [m :i64 0]
               (while (< m tail-count)
-                (buffer-set digits :i64 output-index tail-value)
+                (buffer-set digits output-index tail-value)
                 (set output-index (+ output-index 1))
                 (set m (+ m 1))))
             (set predigit new-predigit)
             (set nines new-nines)))
         (set j (+ j 1)))
-      (buffer-set digits :i64 output-index predigit)
+      (buffer-set digits output-index predigit)
       (set output-index (+ output-index 1))
       ;; Round the last decimal using the extra generated digit.
       (let [last-index :i64 (- output-index 1)
-            extra :i64 (buffer-get digits :i64 last-index)
+            extra :i64 (buffer-get digits last-index)
             carry :i64 (if (>= extra 5) 1 0)
             carry-index :i64 (- last-index 1)]
         (while (> carry 0)
-          (let [value :i64 (+ (buffer-get digits :i64 carry-index) carry)
+          (let [value :i64 (+ (buffer-get digits carry-index) carry)
                 overflow :boolean (>= value 10)
                 next-carry :i64 (if overflow 1 0)
                 stored-value :i64 (if overflow (- value 10) value)]
-            (buffer-set digits :i64 carry-index stored-value)
+            (buffer-set digits carry-index stored-value)
             (set carry next-carry))
           (set carry-index (- carry-index 1))
           (set carry (* carry (if (>= carry-index 1) 1 0)))))
-      (print (buffer-get digits :i64 1))
+      (print (buffer-get digits 1))
       (let [point-index :i64 0
             point-end :i64 (if (> d 0) 1 0)]
         (while (< point-index point-end)
@@ -117,11 +117,11 @@
       (let [digit-index :i64 2
             digit-end :i64 (+ d 1)]
         (while (<= digit-index digit-end)
-          (print (buffer-get digits :i64 digit-index))
+          (print (buffer-get digits digit-index))
           (set digit-index (+ digit-index 1))))
       (print "\n")
-      (free a)
-      (free digits))))
+      (free (cast a :ptr))
+      (free (cast digits :ptr)))))
 
 (defproc main [argc :i32 argv :ptr]
   :i32

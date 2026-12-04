@@ -172,9 +172,11 @@ this order, each step usable on its own:
 - [ ] `shape` and `interface` from clodin-example.clj, if polymorphism over
   `Slice` and `DynamicArray` is wanted.
 
-  Not part of design.md's core. `slice-get`/`slice-set` already work with any
-  struct that has `:pointer` and `:length` fields, so a concrete slice carries
-  the physics loop and this is a language-surface question, not a blocker.
+  Not part of design.md's core. `slice-get`/`slice-set` are generic
+  procedures over the concrete `Slice`, so another struct with `:pointer` and
+  `:length` fields needs a shape before one accessor accepts both. A concrete
+  slice carries the physics loop, so this is a language-surface question, not
+  a blocker.
 
 `DynamicArray`, `assert` and the `pointer` form are not needed for this
 rewrite.

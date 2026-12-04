@@ -198,8 +198,8 @@
 (defproc literal-store [pointer :ptr]
   (store :i32 pointer 42))
 
-(defproc literal-buffer-set [pointer :ptr]
-  (buffer-set pointer :i32 0 42))
+(defproc literal-buffer-set [pointer [:i32 :*]]
+  (buffer-set pointer 0 42))
 
 (defproc literal-if-arms [flag :boolean]
   (let [chosen :i32 (if flag 1 2)]
@@ -426,28 +426,28 @@
 (defproc max-four-f32 [a :f32 b :f32 c :f32 d :f32]
   (max a b c d))
 
-(defproc fill-buffer-f64 [pointer :ptr value :f64 count :i64]
+(defproc fill-buffer-f64 [pointer [:f64 :*] value :f64 count :i64]
   (let [index :i64 0]
     (while (< index count)
-      (buffer-set pointer :f64 index value)
+      (buffer-set pointer index value)
       (set index (+ index 1)))))
 
-(defproc sum-buffer-f64 [pointer :ptr count :i64]
+(defproc sum-buffer-f64 [pointer [:f64 :*] count :i64]
   (let [sum :f64 0.0
         index :i64 0]
     (while (< index count)
-      (set sum (+ sum (buffer-get pointer :f64 index)))
+      (set sum (+ sum (buffer-get pointer index)))
       (set index (+ index 1)))
     sum))
 
-(defproc buffer-i32-at [pointer :ptr index :i64]
-  (buffer-get pointer :i32 index))
+(defproc buffer-i32-at [pointer [:i32 :*] index :i64]
+  (buffer-get pointer index))
 
-(defproc buffer-f64-at [pointer :ptr index :i64]
-  (buffer-get pointer :f64 index))
+(defproc buffer-f64-at [pointer [:f64 :*] index :i64]
+  (buffer-get pointer index))
 
-(defproc buffer-i32-set-at [pointer :ptr index :i64 value :i32]
-  (buffer-set pointer :i32 index value))
+(defproc buffer-i32-set-at [pointer [:i32 :*] index :i64 value :i32]
+  (buffer-set pointer index value))
 
 (deftest test-buffer-get-set
   (let [arena (Arena/ofShared)
@@ -615,22 +615,22 @@
                             "abs-of-pointer" ['value] [:ptr]
                             '[(abs value)] nil false))))
 
-  (testing "a buffer type with no element size is refused while expanding"
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"has no size"
+  (testing "an untyped pointer cannot be indexed without a cast"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No generic specialization"
                           (compiler/define-proc! "clodin.compiler-test"
-                            "buffer-get-void" ['pointer] [:ptr]
-                            '[(buffer-get pointer :void 0)]
+                            "buffer-get-untyped" ['pointer] [:ptr]
+                            '[(buffer-get pointer 0)]
                             nil false))))
 
-  (testing "the macros produce the type of the form they lower to"
+  (testing "a macro and a generic call produce the type of their form"
     (let [environment {:clodin.compiler/namespace "clodin.compiler-test"
                        'pointer {:type :ptr}
                        'integer {:type :i64}
                        'flag {:type :boolean}}]
       (is (= :i64 (compiler/macro-form-type
-                   environment '(buffer-get pointer :i64 0))))
-      (is (= :i32 (compiler/macro-form-type
-                   environment '(buffer-get pointer :i32 integer))))
+                   environment '(generic-identity integer))))
+      (is (= :f64 (compiler/macro-form-type
+                   environment '(generic-identity 1.5))))
       (is (= :f64 (compiler/macro-form-type environment '(sqrt 9.0))))
       (is (= :i32 (compiler/macro-form-type environment '(abs (to-i32 integer)))))
       (is (nil? (compiler/macro-form-type
@@ -1131,11 +1131,11 @@
 (defproc flag-to-i64 [a :i64 b :i64]
   (to-i64 (> a b)))
 
-(defproc set-flag [pointer :ptr index :i64 value :boolean]
-  (buffer-set pointer :boolean index value))
+(defproc set-flag [pointer [:boolean :*] index :i64 value :boolean]
+  (buffer-set pointer index value))
 
-(defproc get-flag [pointer :ptr index :i64]
-  (buffer-get pointer :boolean index))
+(defproc get-flag [pointer [:boolean :*] index :i64]
+  (buffer-get pointer index))
 
 (defproc seed-random [seed :i32]
   (srand seed))
@@ -1400,10 +1400,10 @@
       (compiler/set-build-mode! :reloadable)
       (.set flag ValueLayout/JAVA_LONG 0 0)
       (compiler/define-proc! "clodin.compiler" "reload-test-loop-synth" [] [] [1] nil false)
-      (compiler/define-proc! "clodin.compiler" "reload-test-loop-driver" ['flag 'out] [:ptr :ptr]
+      (compiler/define-proc! "clodin.compiler" "reload-test-loop-driver" ['flag 'out] [:ptr [:i64 :*]]
         '[(let [index :i64 0]
             (while (= (load :i64 flag) 0)
-              (buffer-set out :i64 0 (reload-test-loop-synth))
+              (buffer-set out 0 (reload-test-loop-synth))
               (set index (+ index 1)))
             index)]
         :i64 false)
@@ -1985,8 +1985,8 @@
 (defproc typed-pointer-to-pointer [pointer [[:i64 :*] :*]]
   (typed-load (load pointer)))
 
-(defproc untyped-buffer-still-needs-its-type [pointer :ptr]
-  (buffer-get pointer :i64 0))
+(defproc untyped-buffer-needs-a-cast [pointer :ptr]
+  (buffer-get (cast pointer [:i64 :*]) 0))
 
 (defproc choose-pointer [flag :boolean first-pointer [:i64 :*]
                          second-pointer [:i64 :*]]
@@ -2003,8 +2003,8 @@
         (is (= (+ (.address pointer) 8) (.address (typed-second-address pointer))))
         (is (= 7 (typed-store-and-load (typed-second-address pointer) 7)))
         (is (= 7 (typed-second-value pointer))))
-      (testing "an untyped :ptr still takes the element type"
-        (is (= 42 (untyped-buffer-still-needs-its-type pointer))))
+      (testing "an untyped :ptr needs a cast before it can be indexed"
+        (is (= 42 (untyped-buffer-needs-a-cast pointer))))
       (testing "an if in value position merges two typed pointers with a phi"
         (is (= (.address pointer)
                (.address (choose-pointer true pointer (typed-second-address pointer)))))
@@ -2398,10 +2398,6 @@
   :first :A
   :second :B)
 
-(struct View
-  :pointer [:i64 :*]
-  :length :i64)
-
 (defproc box-value [x :i64] :i64
   (let [box [Box :i64 {:value x}]]
     (:value box)))
@@ -2439,10 +2435,6 @@
 
 (defproc position-slice-x [pointer [Position :*] length :i64] :f32
   (:x (slice-get (to-slice pointer length) 0)))
-
-(defproc view-first [pointer [:i64 :*] length :i64] :i64
-  (let [view [View {:pointer pointer :length length}]]
-    (slice-get view 0)))
 
 (defproc slice-get-out-of-range [pointer [:i64 :*] length :i64 index :i64] :i64
   (slice-get (to-slice pointer length) index))
@@ -2500,18 +2492,14 @@
         (.setAtIndex positions ValueLayout/JAVA_FLOAT 1 2.5)
         (is (= 1.25 (position-slice-x positions 1)))
         (finally
-          (.close arena)))))
-  (testing "the check works for any struct with :pointer and :length"
-    (let [arena (Arena/ofShared)
-          values (.allocate arena 8)]
-      (try
-        (.setAtIndex values ValueLayout/JAVA_LONG 0 11)
-        (is (= 11 (view-first values 1)))
-        (finally
           (.close arena))))))
 
 (deftest test-slice-bounds-trap
-  (let [ir ((requiring-resolve 'clodin.inspect/llvm-ir) "slice-get-out-of-range")]
+  (let [template (get @compiler/generic-procedure-registry
+                      "clodin.core/slice-get#generic$clodin-core-Slice-T$i64")
+        registry-key (get-in template [:specializations "{:T :i64}" :registry-key])
+        ir ((requiring-resolve 'clodin.inspect/llvm-ir) registry-key)]
+    (is (some? registry-key))
     (is (string/includes? ir "llvm.trap"))))
 
 ;;; ---------------------------------------------------------------------------

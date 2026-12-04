@@ -34,9 +34,9 @@
 
   A typed pointer is indexed with (buffer-get pointer index) and
   (buffer-set pointer index value), where index counts elements and is
-  scaled by the element size. Both are macros in clodin.core over
-  pointer-add, *, load and store; the older (buffer-get pointer type index)
-  spelling is only needed for an untyped :ptr. Every pointer is the same
+  scaled by the element size. Both are generic procedures in clodin.core, so
+  a new element type instantiates one specialization; an untyped :ptr has no
+  element type and must be cast to [T :*] first. Every pointer is the same
   opaque LLVM pointer type, so a typed pointer costs no instruction.
 
   A struct is declared with (struct Name :field type ...) and is a value type
@@ -65,9 +65,11 @@
   refused because it cannot be inferred, and a recursive generic call needs an
   explicit return type because inference has no base case. A name with
   concrete overloads resolves those first; a template is used when the name
-  has no concrete overloads. Generic procedures are called from clodin code:
-  their Clojure wrapper refuses, because the specialization is chosen by
-  clodin types rather than by runtime Java values.
+  has no concrete overloads. buffer-get, buffer-set, slice-get and slice-set
+  are generic procedures in clodin.core, so the base library specializes them
+  per element type. Generic procedures are called from clodin code: their
+  Clojure wrapper refuses, because the specialization is chosen by clodin
+  types rather than by runtime Java values.
 
   External C functions are declared with extern, for example
   (extern printf [:ptr] :i32 :varargs). The JIT resolves the symbol from the
@@ -3348,11 +3350,14 @@
                    :procedure-name emitted-name :string-counter 0
                    :namespace referring-namespace
                    :callees {} :globals #{} :labels {} :ssa {}}
-            environment (into {} (map (fn [param-name param-type index]
-                                        [param-name {:type param-type
-                                                     :value (llvm/get-param function index)
-                                                     :kind :param}])
-                                      param-names param-types (range)))
+            ;; The namespace lets form-type resolve a struct name in an
+            ;; argument form while codegen unifies a generic call.
+            environment (into {::namespace referring-namespace}
+                              (map (fn [param-name param-type index]
+                                     [param-name {:type param-type
+                                                  :value (llvm/get-param function index)
+                                                  :kind :param}])
+                                   param-names param-types (range)))
             state (compile-body state environment body-forms
                                 (not statement-body?) return-type)
             result-value (:result-value state)
@@ -4140,7 +4145,9 @@
 
     (keyword? pattern)
     (if-let [bound (get binding pattern)]
-      (when (= bound actual) binding)
+      (when (or (= bound actual)
+                (and adaptable-form (literal-fits? adaptable-form bound)))
+        binding)
       (assoc binding pattern actual))
 
     :else
@@ -5738,15 +5745,15 @@
 ;; 5 bytes at alignment 16, so the byte count and the alignment differ. The
 ;; address is handed back through caller owned memory because the block itself
 ;; dies with the call.
-(defproc stack-scratch-record-address [addresses :ptr]
-  (buffer-set addresses :ptr 0 (stack-allocate 5 16)))
+(defproc stack-scratch-record-address [addresses [:ptr :*]]
+  (buffer-set addresses 0 (stack-allocate 5 16)))
 
 ;; A stack-allocate inside a loop is hoisted to the entry block, so it is one
 ;; block reused on every iteration instead of a new one per iteration.
-(defproc stack-scratch-record-addresses [addresses :ptr count :i64]
+(defproc stack-scratch-record-addresses [addresses [:ptr :*] count :i64]
   (let [index :i64 0]
     (while (< index count)
-      (buffer-set addresses :ptr index (stack-allocate 32 16))
+      (buffer-set addresses index (stack-allocate 32 16))
       (set index (+ index 1)))))
 
 ;; The print helper shape: a stack block instead of malloc.
