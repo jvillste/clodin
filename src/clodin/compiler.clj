@@ -57,6 +57,18 @@
   check an index against that length and trap outside it. The one-argument
   to-slice, which views a fixed array place, waits for fixed arrays.
 
+  A procedure parameter or return pattern may mention a type parameter
+  keyword, so (defproc fill-buffer [pointer [:T :*] value :T count :i64] ...)
+  is a template. A call unifies the argument types with the patterns and
+  instantiates one specialization per binding, shared by every call that binds
+  the same types. A type parameter that only occurs in the return type is
+  refused because it cannot be inferred, and a recursive generic call needs an
+  explicit return type because inference has no base case. A name with
+  concrete overloads resolves those first; a template is used when the name
+  has no concrete overloads. Generic procedures are called from clodin code:
+  their Clojure wrapper refuses, because the specialization is chosen by
+  clodin types rather than by runtime Java values.
+
   External C functions are declared with extern, for example
   (extern printf [:ptr] :i32 :varargs). The JIT resolves the symbol from the
   host process, so libc functions are available without linking anything.
@@ -216,7 +228,9 @@
 
 (declare compile-expression compile-body compile-statement compile-do
          form-type body-form-type resolve-overload-for-forms
-         macroexpand-clodin-form type-name binding-groups)
+         macroexpand-clodin-form type-name binding-groups
+         generic-templates-for-name procedure-name? resolve-generic-template
+         specialize! generic-call-return-type)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Module state
@@ -236,6 +250,22 @@
   ;; that clodin.core registered, because that namespace is not reloaded with
   ;; this one and would never re-register them.
   (atom {}))
+
+;;; generic-procedure-registry maps a template key to a generic procedure
+;;; template: {:qualified-name ... :param-names [...] :param-patterns [...]
+;;; :explicit-return-type pattern-or-:void-or-nil :source-ast [...]
+;;; :specializations {binding-key {:binding ... :registry-key ...}}
+;;; :version n ...}. A specialization is an ordinary procedure registry entry
+;;; under a synthetic qualified name, so nothing else has to know about it.
+(defonce generic-procedure-registry (atom {}))
+
+;;; generic-return-type-cache remembers the inferred return type of one
+;;; specialization per [template-key binding-key].
+(defonce generic-return-type-cache (atom {}))
+
+;;; generic-inference-in-progress guards the return-type inference of a
+;;; specialization against a recursive call that would need it.
+(defonce generic-inference-in-progress (atom #{}))
 
 ;;; external-registry maps an external C function name to
 ;;; {:param-types [...] :return-type ... :varargs? bool}. External functions
@@ -913,12 +943,29 @@
                    argument-values argument-types))
 
 (defn- compile-procedure-call
-  "Compiles a call to another clodin procedure. The overload is selected from
-  the argument forms, then every argument is compiled expecting the selected
-  parameter's type, so a literal can be passed without a cast."
+  "Compiles a call to another clodin procedure. A name with concrete overloads
+  uses those, selected from the argument forms; a generic name unifies the
+  argument types with the templates and specializes the match. Every argument
+  is then compiled expecting the selected parameter's type, so a literal can
+  be passed without a cast."
   [state environment qualified-name argument-forms]
-  (let [procedure (resolve-overload-for-forms environment qualified-name
-                                              argument-forms)
+  (let [procedure
+        (if (seq (procedure-overloads qualified-name))
+          (resolve-overload-for-forms environment qualified-name argument-forms)
+          (let [argument-types (mapv #(form-type environment %) argument-forms)
+                match (when (every? some? argument-types)
+                        (resolve-generic-template qualified-name argument-forms
+                                                  argument-types))]
+            (if match
+              (specialize! (first match) (second match))
+              (throw (ex-info (str "No generic specialization of "
+                                   qualified-name " matches the argument types "
+                                   (vec argument-types))
+                              {:procedure qualified-name
+                               :argument-types argument-types
+                               :candidates (mapv :param-patterns
+                                                 (generic-templates-for-name
+                                                  qualified-name))})))))
         param-types (:param-types procedure)
         [state argument-values argument-types]
         (compile-operands-as state environment argument-forms param-types)]
@@ -996,7 +1043,7 @@
   only when no procedure matches."
   [state environment procedure-symbol argument-forms]
   (let [qualified (names/resolve-name (:namespace state) procedure-symbol
-                                      #(seq (procedure-overloads %)))]
+                                      procedure-name?)]
     (cond
       qualified
       (compile-procedure-call state environment qualified argument-forms)
@@ -2575,11 +2622,14 @@
               :else
               (let [qualified (names/resolve-name
                                referring-namespace operator
-                               #(seq (procedure-overloads %)))
+                               procedure-name?)
                     external (get @external-registry (str operator))]
                 (if qualified
-                  (:return-type (resolve-overload-for-forms
-                                 environment qualified (rest form)))
+                  (if (seq (procedure-overloads qualified))
+                    (:return-type (resolve-overload-for-forms
+                                   environment qualified (rest form)))
+                    (generic-call-return-type environment qualified
+                                              (rest form)))
                   (:return-type external)))))))
       :else nil)))
 
@@ -3165,10 +3215,11 @@
       (if (meta form) (with-meta elaborated (meta form)) elaborated))))
 
 (defn- private-procedure?
-  "True when qualified-name names a procedure that is private to its namespace.
-  A name is private when any of its overloads was defined with defproc-."
+  "True when qualified-name names a procedure or generic template that is
+  private to its namespace."
   [qualified-name]
-  (boolean (some :private (procedure-overloads qualified-name))))
+  (or (boolean (some :private (procedure-overloads qualified-name)))
+      (boolean (some :private (generic-templates-for-name qualified-name)))))
 
 (defn- check-private-reference
   "Throws when operator names a private procedure of another namespace."
@@ -3176,7 +3227,7 @@
   (when (and (symbol? operator) (some? (get environment ::namespace)))
     (let [referring-namespace (get environment ::namespace)
           qualified (names/resolve-name referring-namespace operator
-                                        #(seq (procedure-overloads %)))
+                                        procedure-name?)
           defining-namespace (names/qualified-namespace qualified)]
       (when (and qualified
                  (not= referring-namespace defining-namespace)
@@ -3807,9 +3858,34 @@
             (install-globals! @current-jit))
           entry)))))
 
+(defn- check-procedure-definition!
+  "The checks every procedure definition shares, whether it is concrete or a
+  generic template: a valid short name, clodin.core loaded, a warning about an
+  extern of the same name, static procedures refused in reloadable mode and a
+  macro of the same name refused."
+  [namespace name static?]
+  (names/valid-short-name! "Procedure" name)
+  ;; clodin.core holds the procedures visible unqualified everywhere, such as
+  ;; not, so it has to be loaded before a body that may call one is compiled.
+  (when-not (= namespace names/core-namespace)
+    (require-core!))
+  (when (contains? @external-registry name)
+    (warn! (str "procedure " (names/qualified-name namespace name)
+                " has the same name as the external function " name
+                "; an unqualified call from another namespace reaches the"
+                " extern")))
+  (when (and static? (= @build-mode :reloadable))
+    (throw (ex-info "Static procedures are not implemented yet"
+                    {:procedure name})))
+  (when (get @macro-registry (names/qualified-name namespace name))
+    (throw (ex-info (str "Procedure " (names/qualified-name namespace name)
+                         " conflicts with a macro of the same name")
+                    {:procedure name
+                     :macro (names/qualified-name namespace name)}))))
+
 (defn- define-proc-1!
-  "Defines or redefines a procedure from already parsed parts. The defproc
-  macro calls this at macro expansion time; tests call it directly.
+  "Defines or redefines a concrete procedure from already parsed parts. The
+  defproc macro calls this at macro expansion time; tests call it directly.
 
   Procedures are overloaded by parameter types and arity. A definition with
   the same parameter types replaces that overload, even when its return type
@@ -3828,19 +3904,7 @@
   It is optional and defaults to false."
   [namespace name param-names param-types body-forms explicit-return-type static?
    & [private?]]
-  (names/valid-short-name! "Procedure" name)
-  ;; clodin.core holds the procedures visible unqualified everywhere, such as
-  ;; not, so it has to be loaded before a body that may call one is compiled.
-  (when-not (= namespace names/core-namespace)
-    (require-core!))
-  (when (contains? @external-registry name)
-    (warn! (str "procedure " (names/qualified-name namespace name)
-                " has the same name as the external function " name
-                "; an unqualified call from another namespace reaches the"
-                " extern")))
-  (when (and static? (= @build-mode :reloadable))
-    (throw (ex-info "Static procedures are not implemented yet"
-                    {:procedure name})))
+  (check-procedure-definition! namespace name static?)
   (when (some #{:void} param-types)
     (throw (ex-info (str "Procedure " name " cannot take a :void parameter")
                     {:procedure name :param-types (vec param-types)})))
@@ -3856,11 +3920,6 @@
     (throw (ex-info (str "Procedure " name " declares an unsupported return type "
                          (pr-str explicit-return-type))
                     {:procedure name :return-type explicit-return-type})))
-  (when (get @macro-registry (names/qualified-name namespace name))
-    (throw (ex-info (str "Procedure " (names/qualified-name namespace name)
-                         " conflicts with a macro of the same name")
-                    {:procedure name
-                     :macro (names/qualified-name namespace name)})))
   (let [environment (inference-environment namespace param-names param-types)
         ;; Macros expand before let elaboration and inference, so everything
         ;; below reads the expanded, typed forms. The source forms are kept
@@ -4000,6 +4059,376 @@
                           :generation (inc (:generation existing 0)))))))))
   nil)
 
+;;; ---------------------------------------------------------------------------
+;;; Generic procedures
+;;;
+;;; A generic procedure is a template: a parameter or return pattern may
+;;; mention a type parameter keyword such as :T or :N. A call unifies the
+;;; actual argument types with the parameter patterns, binds the parameters and
+;;; instantiates one specialization. A specialization is an ordinary procedure
+;;; registry entry under a synthetic qualified name, so linking, stubs, AOT and
+;;; re-emission need no special case; the template records its specializations
+;;; so a call with the same binding reuses one.
+;;; ---------------------------------------------------------------------------
+
+(defn- generic-templates-for-name
+  "Every generic template whose source name is qualified-name."
+  [qualified-name]
+  (filterv #(= qualified-name (:qualified-name %))
+           (vals @generic-procedure-registry)))
+
+(defn- procedure-name?
+  "True when qualified-name names a concrete procedure or a generic template."
+  [qualified-name]
+  (or (seq (procedure-overloads qualified-name))
+      (seq (generic-templates-for-name qualified-name))))
+
+(defn- type-pattern-text
+  "A symbol-safe text form of a type pattern, used to mint a specialization
+  name. A type parameter keyword is its name, a pointer appends -ptr and an
+  instantiation joins its head and arguments, so :T becomes T and [Slice :T]
+  becomes clodin-core-Slice-T."
+  [pattern]
+  (cond
+    (types/typed-pointer? pattern)
+    (str (type-pattern-text (first pattern)) "-ptr")
+
+    (and (vector? pattern) (seq pattern) (symbol? (first pattern)))
+    (str (type-pattern-text (first pattern)) "-"
+         (string/join "-" (mapv type-pattern-text (rest pattern))))
+
+    (symbol? pattern) (types/type-text pattern)
+    (keyword? pattern) (name pattern)
+    :else (str pattern)))
+
+(defn- pattern-slot
+  [patterns]
+  (string/join "$" (mapv type-pattern-text patterns)))
+
+(defn- generic-binding-key
+  "A stable text key for one binding of the type parameters."
+  [binding]
+  (pr-str (into (sorted-map) binding)))
+
+(defn- unify-type-pattern
+  "Binds the type parameters in pattern to actual, returning the extended
+  binding map or nil when the types do not match. A type parameter must bind
+  the same type every time it occurs. adaptable-form is the argument form when
+  it is a numeric literal, so a literal can settle on a concrete scalar
+  pattern the way it does for a concrete overload."
+  [binding pattern actual adaptable-form]
+  (cond
+    (types/typed-pointer? pattern)
+    (when (types/typed-pointer? actual)
+      (unify-type-pattern binding (first pattern) (first actual) nil))
+
+    (and (vector? pattern) (seq pattern) (symbol? (first pattern)))
+    (when (and (vector? actual) (seq actual)
+               (= (first pattern) (first actual))
+               (= (count pattern) (count actual)))
+      (reduce (fn [binding [pattern-element actual-element]]
+                (when binding
+                  (unify-type-pattern binding pattern-element actual-element
+                                      nil)))
+              binding
+              (map vector (rest pattern) (rest actual))))
+
+    (contains? types/scalar-types pattern)
+    (when (or (= pattern actual)
+              (and adaptable-form (literal-fits? adaptable-form pattern)))
+      binding)
+
+    (keyword? pattern)
+    (if-let [bound (get binding pattern)]
+      (when (= bound actual) binding)
+      (assoc binding pattern actual))
+
+    :else
+    (when (= pattern actual) binding)))
+
+(defn- unify-type-patterns
+  [patterns argument-forms actual-types]
+  (when (= (count patterns) (count actual-types))
+    (reduce (fn [binding [pattern form actual]]
+              (when binding
+                (unify-type-pattern binding pattern actual
+                                    (when (adaptable-literal? form) form))))
+            {}
+            (map vector patterns argument-forms actual-types))))
+
+(defn- resolve-generic-template
+  "The [template binding] a call with the given argument forms and types
+  instantiates, or nil when no template matches. More than one matching
+  template is an ambiguity."
+  [qualified-name argument-forms argument-types]
+  (let [matches (keep (fn [template]
+                        (when-let [binding (unify-type-patterns
+                                            (:param-patterns template)
+                                            argument-forms argument-types)]
+                          (when (= (count binding)
+                                   (count (:type-parameters template)))
+                            [template binding])))
+                      (generic-templates-for-name qualified-name))]
+    (cond
+      (empty? matches) nil
+      (= 1 (count matches)) (first matches)
+      :else
+      (throw (ex-info (str "Ambiguous generic call to " qualified-name
+                           "; more than one template matches the argument types")
+                      {:procedure qualified-name
+                       :argument-types (vec argument-types)
+                       :candidates (mapv (comp :param-patterns first) matches)})))))
+
+(defn- substitute-type-parameters-in-form
+  "Replaces every type parameter keyword in a source form with its bound type.
+  A type parameter is upper case and appears in a type position, and struct
+  field names and initializer keywords are lower case, so the walk can treat
+  the bound keywords as types wherever they appear."
+  [form binding]
+  (cond
+    (and (keyword? form) (contains? binding form)) (get binding form)
+    (seq? form) (apply list
+                       (mapv #(substitute-type-parameters-in-form % binding)
+                             form))
+    (vector? form) (mapv #(substitute-type-parameters-in-form % binding) form)
+    (map? form) (into (empty form)
+                      (map (fn [[key value]]
+                             [(substitute-type-parameters-in-form key binding)
+                              (substitute-type-parameters-in-form value binding)]))
+                      form)
+    :else form))
+
+(defn- inferred-generic-return-type
+  "The return type of one specialization inferred from its body, expanded and
+  elaborated under the binding without emitting code. A recursive call that
+  needs the type it is inferring is refused, because there is no base case to
+  start from; such a procedure has to declare its return type."
+  [template binding]
+  (let [in-progress-id [(:generic-key template) (generic-binding-key binding)]]
+    (when (contains? @generic-inference-in-progress in-progress-id)
+      (throw (ex-info (str "Cannot infer the return type of the generic procedure "
+                           (:qualified-name template) " for " (pr-str binding)
+                           "; a recursive call needs an explicit return type")
+                      {:procedure (:qualified-name template) :binding binding})))
+    (swap! generic-inference-in-progress conj in-progress-id)
+    (try
+      (let [concrete-params (mapv #(types/substitute-type-parameters % binding)
+                                  (:param-patterns template))
+            source (substitute-type-parameters-in-form (:source-ast template)
+                                                       binding)
+            environment (inference-environment (:namespace template)
+                                               (:param-names template)
+                                               concrete-params)
+            [body-forms _macros] (prepare-body-forms environment source
+                                                     true nil)]
+        (body-form-type environment body-forms))
+      (finally
+        (swap! generic-inference-in-progress disj in-progress-id)))))
+
+(defn- generic-return-type
+  "The return type of one specialization: a declared return pattern is
+  substituted and an inferred one comes from the body under the binding. The
+  result is cached per template and binding; nil means :void."
+  [template binding]
+  (let [cache-key [(:generic-key template) (generic-binding-key binding)]]
+    (if-let [cached (find @generic-return-type-cache cache-key)]
+      (val cached)
+      (let [return-type (if-let [pattern (:explicit-return-type template)]
+                          (when-not (= :void pattern)
+                            (types/substitute-type-parameters pattern binding))
+                          (inferred-generic-return-type template binding))]
+        (swap! generic-return-type-cache assoc cache-key return-type)
+        return-type))))
+
+(defn- generic-call-return-type
+  "The type a call to a generic procedure produces, or nil when no template
+  matches. Used by form-type, which never creates a specialization."
+  [environment qualified-name argument-forms]
+  (let [argument-types (mapv #(form-type environment %) argument-forms)]
+    (when (every? some? argument-types)
+      (when-let [[template binding] (resolve-generic-template
+                                     qualified-name argument-forms
+                                     argument-types)]
+        (generic-return-type template binding)))))
+
+(defn- specialization-key
+  [template-key binding-key]
+  (str template-key "#" binding-key))
+
+(defn- specialization-symbol-suffix
+  [template concrete-params]
+  (str "$g$" (pattern-slot (:param-patterns template)) "$"
+       (param-types-slot concrete-params)))
+
+(defn- specialize!
+  "The specialization entry that a [template binding] instantiates, creating
+  and emitting it on first use. The entry is registered before its body is
+  built, so a recursive call sees the signature."
+  [template binding]
+  (let [template-key (:generic-key template)
+        binding-key (generic-binding-key binding)]
+    (locking compile-lock
+      (let [template (or (get @generic-procedure-registry template-key) template)
+            registry-key (specialization-key template-key binding-key)
+            existing (get @procedure-registry registry-key)]
+        (if (and existing (= (:template-version existing) (:version template)))
+          existing
+          (let [concrete-params (mapv #(types/substitute-type-parameters % binding)
+                                      (:param-patterns template))
+                return-type (generic-return-type template binding)
+                declared-return? (some? (:explicit-return-type template))
+                statement? (= :void (:explicit-return-type template))
+                definition {:namespace (:namespace template)
+                            :name (:name template)
+                            :param-names (:param-names template)
+                            :param-types concrete-params
+                            :return-type return-type
+                            :explicit-return-type (cond
+                                                    statement? :void
+                                                    declared-return? return-type
+                                                    :else nil)
+                            :source-ast (substitute-type-parameters-in-form
+                                         (:source-ast template) binding)
+                            :ast nil
+                            :macros nil
+                            :private (:private template)
+                            :kind (:kind template)
+                            :qualified-name registry-key
+                            :registry-key registry-key
+                            :symbol-suffix (specialization-symbol-suffix
+                                            template concrete-params)
+                            :generic-specialization true
+                            :generic-template-key template-key
+                            :generic-binding binding
+                            :template-version (:version template)}
+                provisional (assoc definition
+                                   :body-symbol nil :bitcode nil
+                                   :callees {} :globals {}
+                                   :stub-symbol nil :stub-signature nil
+                                   :stubs {} :sig-counter 0 :generation 1)]
+            (swap! procedure-registry assoc registry-key provisional)
+            (swap! generic-procedure-registry update template-key
+                   (fn [current]
+                     (assoc-in (or current template)
+                               [:specializations binding-key]
+                               {:binding binding :registry-key registry-key})))
+            (try
+              (let [environment (inference-environment (:namespace template)
+                                                       (:param-names template)
+                                                       concrete-params)
+                    [body-forms macros]
+                    (prepare-body-forms environment (:source-ast definition)
+                                        (not statement?)
+                                        (when-not statement?
+                                          (:explicit-return-type definition)))
+                    definition (assoc definition :ast body-forms :macros macros)
+                    entry (if (= @build-mode :monolithic)
+                            (let [emitted-name (procedure-symbol definition)
+                                  {:keys [bitcode callees globals]}
+                                  (binding [*call-target* :public]
+                                    (build-procedure! (:namespace definition)
+                                                      (:name definition)
+                                                      emitted-name
+                                                      (:param-names definition)
+                                                      (:param-types definition)
+                                                      return-type body-forms
+                                                      statement?))]
+                              (reset! module-dirty true)
+                              (assoc definition
+                                     :body-symbol emitted-name :bitcode bitcode
+                                     :callees callees :globals globals
+                                     :stub-symbol nil :stub-signature nil
+                                     :stubs {} :sig-counter 0 :generation 1))
+                            (let [with-stub (ensure-stub-for-entry!
+                                             registry-key definition)
+                                  body-symbol
+                                  (next-body-symbol (procedure-symbol with-stub))
+                                  {:keys [bitcode callees globals]}
+                                  (binding [*call-target* :stub]
+                                    (build-procedure! (:namespace with-stub)
+                                                      (:name with-stub)
+                                                      body-symbol
+                                                      (:param-names with-stub)
+                                                      (:param-types with-stub)
+                                                      return-type body-forms
+                                                      statement?))]
+                              (install-body! (:stub-symbol with-stub)
+                                             body-symbol bitcode)
+                              (assoc with-stub
+                                     :body-symbol body-symbol :bitcode bitcode
+                                     :callees callees :globals globals
+                                     :generation 1)))]
+                (swap! procedure-registry assoc registry-key entry)
+                entry)
+              (catch Throwable error
+                (swap! procedure-registry dissoc registry-key)
+                (swap! procedure-handles dissoc registry-key)
+                (swap! generic-procedure-registry update template-key
+                       (fn [current]
+                         (update current :specializations dissoc binding-key)))
+                (throw error)))))))))
+
+(defn- register-generic-procedure!
+  "Registers a generic procedure template. The template is not emitted; each
+  call instantiates and caches one specialization. The parameter patterns
+  determine the template identity, so redefining the same patterns updates
+  the template and refreshes its specializations, while another pattern list
+  adds an overload. Changing a pattern list is not a redefinition: it is a new
+  template, and the old specializations keep their old bodies until a reset."
+  [namespace name param-names param-patterns explicit-return-type body-forms
+   static? private?]
+  (check-procedure-definition! namespace name static?)
+  (let [param-patterns (vec param-patterns)
+        parameters (into (set (mapcat types/type-parameters param-patterns))
+                         (when explicit-return-type
+                           (types/type-parameters explicit-return-type)))
+        inferable (set (mapcat types/type-parameters param-patterns))]
+    (doseq [parameter parameters]
+      (when-not (contains? inferable parameter)
+        (throw (ex-info (str "The type parameter " parameter " of procedure "
+                             name " occurs only in the return type and cannot"
+                             " be inferred from the arguments")
+                        {:procedure name :type-parameter parameter}))))
+    (when (some #{:void} param-patterns)
+      (throw (ex-info (str "Procedure " name " cannot take a :void parameter")
+                      {:procedure name :param-patterns param-patterns})))
+    (doseq [pattern (concat param-patterns
+                            (when explicit-return-type [explicit-return-type]))]
+      (when-not (= :void pattern)
+        (when-not (types/value-pattern? parameters pattern)
+          (throw (ex-info (str "Procedure " name " has the invalid type pattern "
+                               (pr-str pattern))
+                          {:procedure name :pattern pattern})))))
+    (let [qualified (names/qualified-name namespace name)
+          template-key (str qualified "#generic$" (pattern-slot param-patterns))
+          existing (get @generic-procedure-registry template-key)]
+      (locking compile-lock
+        (let [template {:namespace namespace
+                        :name name
+                        :qualified-name qualified
+                        :generic-key template-key
+                        :type-parameters (vec parameters)
+                        :param-names (vec param-names)
+                        :param-patterns param-patterns
+                        :explicit-return-type explicit-return-type
+                        :source-ast (vec body-forms)
+                        :private (boolean private?)
+                        :kind (if static? :static :reloadable)
+                        :version (inc (or (:version existing) 0))
+                        :specializations (or (:specializations existing) {})}]
+          (swap! generic-procedure-registry assoc template-key template)
+          (swap! generic-return-type-cache
+                 (fn [cache]
+                   (into {}
+                         (remove (fn [[[cached-template _binding]]]
+                                   (= cached-template template-key)))
+                         cache)))
+          (when (seq (:specializations template))
+            (doseq [{:keys [binding]} (vals (:specializations template))]
+              (specialize! template binding))
+            (reemit-all-bodies!))
+          template)))))
+
 (defn define-proc!
   "Defines or redefines a procedure from already parsed parts. The defproc
   macro calls this at macro expansion time; tests call it directly.
@@ -4009,12 +4438,18 @@
   documents the rest."
   [namespace name param-names param-types body-forms explicit-return-type
    static? & [private?]]
-  (define-proc-1! namespace name param-names
-    (mapv #(types/resolve-type namespace %) param-types)
-    body-forms
-    (when explicit-return-type
-      (types/resolve-type namespace explicit-return-type))
-    static? (boolean private?)))
+  (let [param-types (mapv #(types/resolve-type namespace %) param-types)
+        explicit-return-type (when explicit-return-type
+                               (types/resolve-type namespace explicit-return-type))
+        parameters (into (set (mapcat types/type-parameters param-types))
+                         (when explicit-return-type
+                           (types/type-parameters explicit-return-type)))]
+    (if (seq parameters)
+      (register-generic-procedure! namespace name param-names param-types
+                                   explicit-return-type body-forms
+                                   static? (boolean private?))
+      (define-proc-1! namespace name param-names param-types body-forms
+        explicit-return-type static? (boolean private?)))))
 
 (defn reset-module!
   "Disposes the JIT, drops every stub, body, handle and global, and rebuilds
@@ -4611,7 +5046,8 @@
                                            qualified)
                                       {:macro qualified})))]
     (locking compile-lock
-      (when (seq (procedure-entries-for-name qualified))
+      (when (or (seq (procedure-entries-for-name qualified))
+                (seq (generic-templates-for-name qualified)))
         (throw (ex-info (str "Macro " qualified
                              " conflicts with a procedure of the same name")
                         {:macro qualified})))
@@ -4638,7 +5074,8 @@
   (names/valid-short-name! "Macro" name)
   (let [qualified (names/qualified-name namespace (str name))]
     (locking compile-lock
-      (when (seq (procedure-entries-for-name qualified))
+      (when (or (seq (procedure-entries-for-name qualified))
+                (seq (generic-templates-for-name qualified)))
         (throw (ex-info (str "Macro " qualified
                              " conflicts with a procedure of the same name")
                         {:macro qualified})))
@@ -4680,7 +5117,8 @@
   (let [namespace (str *ns*)
         qualified (names/qualified-name namespace (str name))
         no-clojure-wrapper? (boolean (:no-clojure-wrapper (meta name)))]
-    (when (seq (procedure-entries-for-name qualified))
+    (when (or (seq (procedure-entries-for-name qualified))
+              (seq (generic-templates-for-name qualified)))
       (throw (ex-info (str "Macro " qualified
                            " conflicts with a procedure of the same name")
                       {:macro qualified})))
@@ -4740,7 +5178,8 @@
           qualified (symbol defining-namespace short-name)]
       (names/valid-short-name! "Struct" short-name)
       (locking compile-lock
-        (when (seq (procedure-entries-for-name qualified-name))
+        (when (or (seq (procedure-entries-for-name qualified-name))
+                  (seq (generic-templates-for-name qualified-name)))
           (throw (ex-info (str "Struct " qualified-name
                                " conflicts with a procedure of the same name")
                           {:struct qualified})))
@@ -4837,17 +5276,43 @@
       (boolean (:static (meta name)))
       private?)
     (let [qualified (names/qualified-name namespace (str name))
-          arities (->> (procedure-overloads qualified)
-                       (map (comp count :param-types))
-                       distinct
-                       sort)]
-      `(defn ~(if private? (vary-meta name assoc :private true) name)
-         ~@(for [arity arities
-                 :let [arguments (mapv (fn [index]
-                                         (gensym (str "argument" index)))
-                                       (range arity))]]
-             `([~@arguments]
-               (invoke-procedure ~qualified [~@arguments])))))))
+          concrete (procedure-overloads qualified)
+          templates (when (empty? concrete)
+                      (generic-templates-for-name qualified))
+          arities (if (seq concrete)
+                    (->> concrete
+                         (map (comp count :param-types))
+                         distinct
+                         sort)
+                    (->> templates
+                         (map (comp count :param-patterns))
+                         distinct
+                         sort))]
+      (cond
+        (seq concrete)
+        `(defn ~(if private? (vary-meta name assoc :private true) name)
+           ~@(for [arity arities
+                   :let [arguments (mapv (fn [index]
+                                           (gensym (str "argument" index)))
+                                         (range arity))]]
+               `([~@arguments]
+                 (invoke-procedure ~qualified [~@arguments]))))
+
+        (seq templates)
+        `(defn ~(if private? (vary-meta name assoc :private true) name)
+           ~@(for [arity arities
+                   :let [arguments (mapv (fn [index]
+                                           (gensym (str "argument" index)))
+                                         (range arity))]]
+               `([~@arguments]
+                 (throw (ex-info ~(str "The generic procedure " qualified
+                                       " is specialized at a clodin call site"
+                                       " and cannot be called from Clojure yet")
+                                 {:procedure ~qualified})))))
+
+        :else
+        (throw (ex-info (str "Procedure " qualified " was not registered")
+                        {:procedure qualified}))))))
 
 (defmacro defvar
   "Defines a top level mutable variable that native code and Clojure share.
@@ -4900,6 +5365,14 @@
   The procedure is registered as namespace/name, where the namespace is the
   namespace the form is evaluated in, and its native symbol is
   namespace.name. Procedures may be overloaded by parameter types and arity.
+
+  A parameter or return type that mentions an upper-case type parameter
+  keyword such as :T makes the procedure a generic template instead of a
+  concrete overload. Each call binds the parameters from its argument types
+  and instantiates one specialization, shared by calls with the same binding;
+  every type parameter must occur in a parameter type so it can be inferred.
+  A generic procedure is called from clodin code and its Clojure wrapper
+  refuses, because specialization is a clodin type decision.
   A definition with the same parameter types replaces that overload; another
   parameter list adds an overload. The first overload keeps the plain native
   symbol, later ones append a suffix derived from their parameter types.

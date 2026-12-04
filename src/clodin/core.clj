@@ -133,10 +133,11 @@
 
 ;; slice-get and slice-set check the index against the slice length and trap
 ;; instead of reading or writing outside the view. They are macros rather than
-;; procedures because the element type comes from the slice type and generic
-;; procedures do not exist yet; each binds the slice and the index once, so a
-;; call expression is evaluated once. The check is two comparisons and the
-;; branch is the same shape the print runtime uses for its writer pointer.
+;; generic procedures because a macro also works with any struct that has
+;; :pointer and :length fields, which a [Slice :T] parameter cannot express
+;; until shapes exist, and because the check inlines at the call site instead
+;; of crossing a procedure boundary. Each binds the slice and the index once,
+;; so a call expression is evaluated once.
 (defn- slice-element-type-of
   "The element type of the slice an argument form produces, or nil when it is
   not a slice. Used by slice-get and slice-set while they expand."

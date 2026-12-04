@@ -112,21 +112,19 @@ Constraints for anything new. Changing one is a deliberate step, not a detail.
 ## Aggregate layer: removing raw pointers from the spring layout
 
 `examples.clodin-spring-layout` takes its buffers from a Clojure arena as an
-address. Structs, generic structs, typed pointers, `cast`,
+address. Structs, generic structs, generic procedures, typed pointers, `cast`,
 `size-of`/`align-of`, `trap`, `to-slice` and checked `slice-get`/`slice-set`
 are implemented, so a node is one `Position`, the positions and displacements
 are `[Slice Position]`, the CSR buffers are `[Slice :i64]` and the physics no
 longer carries a count. The CSR geometry itself and the arena seam remain. In
 this order, each step usable on its own:
 
-- [ ] Generic procedures.
+- [ ] Length parameters.
 
-  A procedure with a type parameter is a template: `fill-buffer [pointer
-  [:T :*] value :T count :i64]` binds `:T` at the call, unifies the argument
-  types with the parameter patterns and emits one specialization per binding.
-  Generic structs already exist, and `Slice` is one; until generic procedures
-  exist the base-library `slice-get`/`slice-set` stay macros and any user
-  procedure over a slice must name its element type.
+  A generic procedure may only take type parameters. A length parameter is the
+  `:N` of a fixed array `[T :N]`, bound at the call from an array argument and
+  used by `array-length` and by `to-slice`'s one-argument form, which both wait
+  for fixed arrays.
 
 - [ ] Fixed arrays and the one-argument `to-slice`.
 
@@ -155,6 +153,21 @@ this order, each step usable on its own:
   point from the arena pointer. Marshalling needs a `MemoryLayout` for a
   struct (size, alignment, field offsets) so panama can pass and return a
   `MemorySegment`; then the public signatures could take slices directly.
+
+- [ ] Generic procedures from Clojure.
+
+  A generic template is specialized by clodin types, and its Clojure wrapper
+  refuses. Calling one from the REPL would have to infer the type parameters
+  from the runtime Java values, which can say that a `MemorySegment` is an
+  address but not what it points at; only scalar arguments could bind a
+  parameter, and the rest would have to be supplied explicitly.
+
+- [ ] Mixing a concrete overload with a generic template of the same name.
+
+  A name with concrete overloads resolves those first, so a template of the
+  same name is unreachable for a call those overloads do not match. Either
+  fall back to the template after a failed concrete match, or make the mix an
+  error at definition.
 
 - [ ] `shape` and `interface` from clodin-example.clj, if polymorphism over
   `Slice` and `DynamicArray` is wanted.

@@ -2513,3 +2513,178 @@
 (deftest test-slice-bounds-trap
   (let [ir ((requiring-resolve 'clodin.inspect/llvm-ir) "slice-get-out-of-range")]
     (is (string/includes? ir "llvm.trap"))))
+
+;;; ---------------------------------------------------------------------------
+;;; Generic procedures
+;;; ---------------------------------------------------------------------------
+
+(defproc generic-identity [value :T] :T
+  value)
+
+(defproc identity-integer [] :i64
+  (generic-identity 41))
+
+(defproc identity-float [] :f64
+  (generic-identity 2.5))
+
+(defproc generic-second-of-pair [first-value :T second-value :T] :T
+  second-value)
+
+(defproc second-of-integers [] :i64
+  (generic-second-of-pair 1 2))
+
+(defproc generic-fill [pointer [:T :*] value :T count :i64]
+  (let [index :i64 0]
+    (while (< index count)
+      (buffer-set pointer index value)
+      (set index (+ index 1)))))
+
+(defproc fill-i64-values [pointer [:i64 :*] value :i64 count :i64]
+  (generic-fill pointer value count))
+
+(defproc generic-first-of-three [first-value :f32 second-value :T
+                                 third-value :T] :T
+  second-value)
+
+(defproc first-of-three-f64 [] :f64
+  (generic-first-of-three 1.5 2.5 3.5))
+
+(defproc fill-f32-values [pointer [:f32 :*] value :f32 count :i64]
+  (generic-fill pointer value count))
+
+(defproc generic-slice-first [slice [Slice :T]] :T
+  (slice-get slice 0))
+
+(defproc first-i64-of [pointer [:i64 :*] length :i64] :i64
+  (generic-slice-first (to-slice pointer length)))
+
+(defproc generic-slice-sum [slice [Slice :T]] :T
+  (+ (slice-get slice 0) (slice-get slice 1)))
+
+(defproc sum-first-two-i32 [pointer [:i32 :*] length :i64] :i32
+  (generic-slice-sum (to-slice pointer length)))
+
+(defproc sum-first-two-f32 [pointer [:f32 :*] length :i64] :f32
+  (generic-slice-sum (to-slice pointer length)))
+
+(deftest test-generic-procedures
+  (testing "one template instantiates once per argument type"
+    (is (= 41 (identity-integer)))
+    (is (= 2.5 (identity-float)))
+    (let [template (get @compiler/generic-procedure-registry
+                        "clodin.compiler-test/generic-identity#generic$T")]
+      (is (= 2 (count (:specializations template))))
+      (is (= #{:i64 :f64}
+             (set (map (comp :T :binding)
+                       (vals (:specializations template))))))))
+  (testing "a type parameter may appear more than once"
+    (is (= 2 (second-of-integers))))
+  (testing "a literal adapts to a concrete scalar parameter"
+    (is (= 2.5 (first-of-three-f64))))
+  (testing "a pointer pattern binds the element type"
+    (let [arena (Arena/ofShared)
+          values (.allocate arena 32)]
+      (try
+        (fill-i64-values values 7 3)
+        (is (= 7 (.getAtIndex values ValueLayout/JAVA_LONG 0)))
+        (is (= 7 (.getAtIndex values ValueLayout/JAVA_LONG 2)))
+        (fill-f32-values values 1.5 3)
+        (is (= 1.5 (.getAtIndex values ValueLayout/JAVA_FLOAT 0)))
+        (finally
+          (.close arena)))))
+  (testing "a slice pattern binds the element type"
+    (let [arena (Arena/ofShared)
+          integers (.allocate arena 16)
+          small-integers (.allocate arena 8)
+          floats (.allocate arena 8)]
+      (try
+        (.setAtIndex integers ValueLayout/JAVA_LONG 0 10)
+        (.setAtIndex integers ValueLayout/JAVA_LONG 1 20)
+        (is (= 10 (first-i64-of integers 2)))
+        (.setAtIndex small-integers ValueLayout/JAVA_INT 0 10)
+        (.setAtIndex small-integers ValueLayout/JAVA_INT 1 20)
+        (is (= 30 (sum-first-two-i32 small-integers 2)))
+        (.setAtIndex floats ValueLayout/JAVA_FLOAT 0 1.5)
+        (.setAtIndex floats ValueLayout/JAVA_FLOAT 1 2.5)
+        (is (= 4.0 (sum-first-two-f32 floats 2)))
+        (finally
+          (.close arena))))))
+
+(deftest test-generic-errors
+  (testing "a type parameter that only occurs in the return type is not inferable"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be inferred"
+                          (compiler/define-proc! "clodin.compiler-test"
+                            "return-only" [] [] '[1] :T false))))
+  (testing "the same parameter must bind the same type every time"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No generic specialization"
+                          (compiler/define-proc! "clodin.compiler-test"
+                            "mixed-generics" [] []
+                            '[(clodin.compiler-test/generic-second-of-pair 1 2.5)]
+                            nil false))))
+  (testing "a recursive call needs an explicit return type"
+    (compiler/define-proc! "clodin.compiler-test" "recursive-inferred"
+      ['value] [:T] '[(recursive-inferred value)] nil false)
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"explicit return type"
+                          (compiler/define-proc! "clodin.compiler-test"
+                            "call-recursive-inferred" [] []
+                            '[(recursive-inferred 1)] nil false)))))
+
+(deftest test-generic-reloadable
+  (try
+    (compiler/set-build-mode! :reloadable)
+    (compiler/define-proc! "clodin.compiler-test" "generic-reloadable"
+      ['value] [:T] '[(+ value value)] nil false)
+    (compiler/define-proc! "clodin.compiler-test" "call-reloadable" [] []
+      '[(generic-reloadable 4)] nil false)
+    (is (= 8 (compiler/invoke-procedure "clodin.compiler-test/call-reloadable" [])))
+    (testing "a redefinition refreshes the specialization behind its stub"
+      (compiler/define-proc! "clodin.compiler-test" "generic-reloadable"
+        ['value] [:T] '[(+ value value value)] nil false)
+      (is (= 12 (compiler/invoke-procedure "clodin.compiler-test/call-reloadable" []))))
+    (finally
+      (doseq [name ["generic-reloadable" "call-reloadable"]]
+        (let [qualified (str "clodin.compiler-test/" name)]
+          (swap! compiler/procedure-registry
+                 (fn [registry]
+                   (into {}
+                         (remove (fn [[key entry]]
+                                   (.startsWith (str (or (:qualified-name entry)
+                                                         key))
+                                                qualified)))
+                         registry)))
+          (swap! compiler/procedure-handles
+                 (fn [handles]
+                   (into {}
+                         (remove (fn [[key _]] (.startsWith (str key) qualified)))
+                         handles))))
+        (swap! compiler/generic-procedure-registry
+               dissoc (str "clodin.compiler-test/generic-reloadable#generic$T")))
+      (compiler/set-build-mode! :monolithic))))
+
+(deftest test-generic-redefinition
+  (try
+    (compiler/define-proc! "clodin.compiler-test" "redefined-generic"
+      ['value] [:T] '[(+ value value)] nil false)
+    (compiler/define-proc! "clodin.compiler-test" "call-redefined" [] []
+      '[(redefined-generic 3)] nil false)
+    (is (= 6 (compiler/invoke-procedure "clodin.compiler-test/call-redefined" [])))
+    (testing "a redefinition with the same patterns refreshes every specialization"
+      (compiler/define-proc! "clodin.compiler-test" "redefined-generic"
+        ['value] [:T] '[(+ value value value)] nil false)
+      (is (= 9 (compiler/invoke-procedure "clodin.compiler-test/call-redefined" []))))
+    (finally
+      (doseq [name ["redefined-generic" "call-redefined"]]
+        (let [qualified (str "clodin.compiler-test/" name)]
+          (swap! compiler/procedure-registry
+                 (fn [registry]
+                   (into {}
+                         (remove (fn [[key entry]]
+                                   (= qualified (or (:qualified-name entry) key))))
+                         registry)))
+          (swap! compiler/procedure-handles
+                 (fn [handles]
+                   (into {}
+                         (remove (fn [[key _]] (.startsWith (str key) qualified)))
+                         handles))))
+        (swap! compiler/generic-procedure-registry
+               dissoc (str "clodin.compiler-test/redefined-generic#generic$T"))))))

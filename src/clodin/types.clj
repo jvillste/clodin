@@ -196,18 +196,29 @@
 ;;; Instantiation and layout
 ;;; ---------------------------------------------------------------------------
 
-(defn struct-type-parameters
+(defn upper-case-keyword?
+  "True when form is a keyword whose name starts with an upper-case letter,
+  which is how a type parameter is written."
+  [form]
+  (and (keyword? form)
+       (let [text (name form)]
+         (and (seq text) (Character/isUpperCase ^char (first text))))))
+
+(defn type-parameters
   "The type parameter keywords a written type mentions, at any depth. A
-  declaration uses it to refuse a field that names a parameter it does not
-  declare."
+  parameter is an upper-case keyword, so an unknown lower-case keyword such
+  as :i8 is not mistaken for one. A struct declaration uses this to refuse a
+  field that names a parameter it does not declare, and a procedure uses it
+  to find its template parameters."
   [type]
   (cond
     (= :* type) #{}
-    (keyword? type) (if (or (contains? scalar-types type) (= :void type))
-                      #{}
-                      #{type})
+    (and (upper-case-keyword? type)
+         (not (contains? scalar-types type))
+         (not= :void type)) #{type}
+    (keyword? type) #{}
     (vector? type) (reduce (fn [parameters element]
-                             (into parameters (struct-type-parameters element)))
+                             (into parameters (type-parameters element)))
                            #{} type)
     :else #{}))
 
@@ -221,6 +232,31 @@
     (and (vector? type) (seq type) (symbol? (first type)))
     (into [(first type)] (mapv #(substitute-type % substitution) (rest type)))
     :else type))
+
+(defn substitute-type-parameters
+  "Replaces the type parameters in a type pattern with the arguments of one
+  binding, as a generic struct instantiation or a generic procedure
+  specialization does."
+  [type binding]
+  (substitute-type type binding))
+
+(defn value-pattern?
+  "True when type is a well-formed value pattern for a generic procedure: a
+  value type whose type parameter keywords come from parameters. A struct
+  instantiation has to name a registered struct of the right arity, and a
+  pointer pattern points at a value pattern."
+  [parameters type]
+  (cond
+    (contains? scalar-types type) true
+    (contains? parameters type) true
+    (typed-pointer? type) (value-pattern? parameters (first type))
+    (symbol? type) (when-let [declaration (get @struct-registry type)]
+                     (empty? (:type-parameters declaration)))
+    (and (vector? type) (>= (count type) 2) (symbol? (first type)))
+    (when-let [declaration (get @struct-registry (first type))]
+      (and (= (count (:type-parameters declaration)) (dec (count type)))
+           (every? #(value-pattern? parameters %) (rest type))))
+    :else false))
 
 (defn- align-up
   [offset alignment]
@@ -344,12 +380,12 @@
   redefinition with anything else is refused, because procedures already
   emitted against the old layout would keep it; change a struct in a fresh
   session instead."
-  [qualified type-parameters fields]
+  [qualified declared-parameters fields]
   (when-not (and (symbol? qualified) (namespace qualified))
     (throw (ex-info (str "A struct type must be a namespaced symbol, got "
                          (pr-str qualified))
                     {:type qualified})))
-  (doseq [parameter type-parameters]
+  (doseq [parameter declared-parameters]
     (when-not (keyword? parameter)
       (throw (ex-info (str "A type parameter must be a keyword, got "
                            (pr-str parameter))
@@ -358,12 +394,13 @@
       (throw (ex-info (str "The type parameter " parameter
                            " shadows a built-in type")
                       {:type qualified :type-parameter parameter}))))
-  (when-not (= (count type-parameters) (count (distinct type-parameters)))
+  (when-not (= (count declared-parameters)
+               (count (distinct declared-parameters)))
     (throw (ex-info (str "The struct " qualified " repeats a type parameter")
-                    {:type qualified :type-parameters (vec type-parameters)})))
-  (let [declared (set type-parameters)
+                    {:type qualified :type-parameters (vec declared-parameters)})))
+  (let [declared (set declared-parameters)
         used (reduce (fn [used [_ field-type]]
-                       (into used (struct-type-parameters field-type)))
+                       (into used (type-parameters field-type)))
                      #{} fields)]
     (when-let [unknown (first (remove declared used))]
       (throw (ex-info (str "The struct " qualified " uses " unknown
@@ -372,7 +409,7 @@
                       {:type qualified :type-parameter unknown}))))
   (let [existing (get @struct-registry qualified)]
     (when (and existing
-               (or (not= (:type-parameters existing) (vec type-parameters))
+               (or (not= (:type-parameters existing) (vec declared-parameters))
                    (not= (:fields existing) (vec fields))))
       (throw (ex-info (str "The struct " (type-text qualified)
                            " is already defined with different fields;"
@@ -384,12 +421,12 @@
     (let [declaration {:namespace (namespace qualified)
                        :name (name qualified)
                        :qualified qualified
-                       :type-parameters (vec type-parameters)
+                       :type-parameters (vec declared-parameters)
                        :fields (vec fields)}]
       (swap! struct-registry assoc qualified declaration)
       (swap! structs-in-progress dissoc qualified)
       (try
-        (when (empty? type-parameters)
+        (when (empty? declared-parameters)
           (struct-instance qualified))
         (catch Throwable error
           (if existing
