@@ -143,37 +143,39 @@
   [environment slice-form]
   (types/slice-element-type (compiler/macro-form-type environment slice-form)))
 
+;; slice# and index# are syntax-quote auto-gensyms. Clojure fixes an
+;; auto-gensym once per macro definition, so every expansion reuses the same
+;; symbol; that is fine for a let local, because a nested expansion only
+;; shadows the outer one. A label is function scoped instead, so the same
+;; symbol twice is a redefinition, which is why if, when and while call
+;; gensym at expansion time.
 (macro ^:no-clojure-wrapper slice-get [slice index]
-  (let [slice-name (gensym "slice")
-        index-name (gensym "index")]
-    (when-not (slice-element-type-of &env slice)
-      (throw (ex-info (str "slice-get expects a slice: a struct with a"
-                           " :pointer field of a typed pointer and a :length"
-                           " :i64 field")
-                      {:slice slice})))
-    `(let [~slice-name ~slice
-           ~index-name :i64 ~index]
-       (if (< ~index-name 0)
+  (when-not (slice-element-type-of &env slice)
+    (throw (ex-info (str "slice-get expects a slice: a struct with a"
+                         " :pointer field of a typed pointer and a :length"
+                         " :i64 field")
+                    {:slice slice})))
+  `(let [slice# ~slice
+         index# :i64 ~index]
+     (if (< index# 0)
+       (trap)
+       (if (>= index# (:length slice#))
          (trap)
-         (if (>= ~index-name (:length ~slice-name))
-           (trap)
-           (buffer-get (:pointer ~slice-name) ~index-name))))))
+         (buffer-get (:pointer slice#) index#)))))
 
 (macro ^:no-clojure-wrapper slice-set [slice index value]
-  (let [slice-name (gensym "slice")
-        index-name (gensym "index")]
-    (when-not (slice-element-type-of &env slice)
-      (throw (ex-info (str "slice-set expects a slice: a struct with a"
-                           " :pointer field of a typed pointer and a :length"
-                           " :i64 field")
-                      {:slice slice})))
-    `(let [~slice-name ~slice
-           ~index-name :i64 ~index]
-       (if (< ~index-name 0)
+  (when-not (slice-element-type-of &env slice)
+    (throw (ex-info (str "slice-set expects a slice: a struct with a"
+                         " :pointer field of a typed pointer and a :length"
+                         " :i64 field")
+                    {:slice slice})))
+  `(let [slice# ~slice
+         index# :i64 ~index]
+     (if (< index# 0)
+       (trap)
+       (if (>= index# (:length slice#))
          (trap)
-         (if (>= ~index-name (:length ~slice-name))
-           (trap)
-           (buffer-set (:pointer ~slice-name) ~index-name ~value))))))
+         (buffer-set (:pointer slice#) index# ~value)))))
 
 ;; LLVM intrinsics are declared like any other external function. The suffix
 ;; names the overload, so llvm.minnum.f64 is the f64 version of llvm.minnum.
