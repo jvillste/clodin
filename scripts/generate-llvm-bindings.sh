@@ -520,6 +520,13 @@ fi
 mkdir -p "$(dirname "$jextract_current")"
 ln -s "$link_target" "$jextract_current"
 
+# tools.deps resolves the target/current symlink to its concrete directory
+# when it computes a classpath. Touching deps.edn invalidates the cached
+# classpath of every project that depends on clodin, so the next clojure
+# invocation follows the symlink to these freshly generated classes. A
+# running REPL keeps its old classpath and must be restarted.
+touch "$root_dir/deps.edn"
+
 printf 'Platform:       %s\n' "$jextract_platform"
 printf 'Active classes: %s -> %s\n' "$jextract_current" "$link_target"
 printf 'Done.\n'

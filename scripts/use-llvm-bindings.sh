@@ -13,6 +13,11 @@
 # macos-aarch64 or linux-aarch64. Without it, the current OS and
 # architecture are detected.
 #
+# Switching also invalidates the Clojure classpath caches. tools.deps
+# resolves the target/current symlink to its concrete classes directory when
+# it computes a classpath, so a cached classpath keeps pointing at the old
+# platform until it is recomputed.
+#
 set -euo pipefail
 
 usage() {
@@ -79,6 +84,13 @@ fi
 
 mkdir -p "$(dirname "$current")"
 ln -s "classes/$platform" "$current"
+
+# tools.deps records the mtime of clodin/deps.edn in the cache manifest of
+# every project that depends on clodin. Touching it makes the next clojure
+# invocation recompute the classpath, which follows the symlink to the new
+# platform instead of reusing the canonicalised path of the old one. A
+# running REPL keeps its already computed classpath and must be restarted.
+touch "$root_dir/deps.edn"
 
 printf 'Active LLVM bindings: %s -> classes/%s\n' "$current" "$platform"
 
