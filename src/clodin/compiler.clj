@@ -95,6 +95,10 @@
   visible local bindings, so a macro can adapt to the type its position
   expects. The expected type is nil when no context supplies one.
 
+  A clodin expression can be evaluated directly with the evaluate macro,
+  which compiles it as a new procedure and runs it at once:
+  (evaluate (+ 1 2)) returns 3.
+
   Source-level SSA values are defined with (ssa name value) or
   (ssa name type value). They are immutable LLVM values, not stack
   temporaries. (phi type join-label [predecessor-label value] ...) merges
@@ -5439,6 +5443,29 @@
   [name params & body]
   (defproc-form (str *ns*) name params body true))
 
+(defmacro evaluate
+  "Compiles clodin forms as a new procedure and runs it immediately,
+  returning the value of the last form.
+
+  (evaluate (+ 1 2))                               ; => 3
+  (evaluate (let [value :i64 4] (* value value)))  ; => 16
+
+  The forms are clodin source, not Clojure code: they are elaborated and
+  compiled like a defproc body, so they cannot see Clojure locals. The
+  procedure is registered in the calling namespace under a generated name
+  and the value crosses the JVM boundary through the same downcall handle
+  a defproc call uses. A leading type keyword is the return type, as in
+  defproc, so (evaluate :i32 (+ 1 2)) returns a 32 bit value."
+  [& body]
+  (when (empty? body)
+    (throw (ex-info "evaluate needs at least one clodin form"
+                    {:form 'evaluate})))
+  (let [namespace (str *ns*)
+        name (gensym "evaluate")
+        qualified (names/qualified-name namespace (str name))]
+    (defproc-form namespace name [] body false)
+    `(invoke-procedure ~qualified [])))
+
 ;;; if and to-f32 support
 
 ;;; External C functions
@@ -5474,6 +5501,26 @@
                                         [:ptr] :i32 true))))))
     (finally
       (swap! external-registry dissoc "clodin-test-extern"))))
+
+(deftest test-evaluate
+  (testing "an expression is compiled as a procedure and returns its value"
+    (is (= 3 (evaluate (+ 1 2))))
+    (is (= 4 (evaluate (+ 2 2))))
+    (is (= 7.5 (evaluate (+ 3.0 4.5))))
+    (is (= true (evaluate (< 1 2))))
+    (is (= 16 (evaluate (let [value :i64 4] (* value value))))))
+
+  (testing "a leading type keyword selects the return type"
+    (is (instance? Long (evaluate (+ 1 2))))
+    (is (instance? Integer (evaluate :i32 (+ 1 2))))
+    (is (= 3 (evaluate :i32 (+ 1 2)))))
+
+  (testing "a runtime expansion registers a fresh procedure"
+    (let [before (count @procedure-registry)
+          expansion (binding [*ns* (the-ns 'clodin.compiler)]
+                      (macroexpand '(evaluate (+ 20 22))))]
+      (is (= (inc before) (count @procedure-registry)))
+      (is (= 42 (eval expansion))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Reloadable mode tests
